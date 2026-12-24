@@ -44,8 +44,9 @@ jobs:
           cd "$REPO_DIR"
           mkdir -p dist
           go build -trimpath -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME:-dev}" -o dist/proxy-mgr ./cmd/proxy-mgr
-          tar -czf "${GITHUB_WORKSPACE}/proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" -C dist proxy-mgr
-          sha256sum "${GITHUB_WORKSPACE}/proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" > "${GITHUB_WORKSPACE}/proxy-mgr-linux-${{ matrix.goarch }}.tar.gz.sha256"
+          PKG="proxy-mgr-linux-${{ matrix.goarch }}.tar.gz"
+          tar -czf "${GITHUB_WORKSPACE}/${PKG}" -C dist proxy-mgr
+          (cd "${GITHUB_WORKSPACE}" && sha256sum "${PKG}" > "${PKG}.sha256")
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
