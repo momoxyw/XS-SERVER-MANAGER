@@ -28,26 +28,30 @@ case "$ARCH" in
   *) echo "不支持的架构: $ARCH" >&2; exit 1 ;;
 esac
 
-for dep in curl tar sha256sum; do
+for dep in curl tar sha256sum python3; do
   need_cmd "$dep" || { apt-get update -y && apt-get install -y "$dep"; }
 done
 
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
 if [[ "$VERSION" == "latest" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  TAG="$(curl -fsSL "$API_URL" | grep -m1 '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')"
+  curl -fsSL "$API_URL" -o "${TMP_DIR}/release.json"
+  TAG="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["tag_name"])' "${TMP_DIR}/release.json")"
 else
   TAG="$VERSION"
 fi
 
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 TAR_NAME="proxy-mgr-linux-${ASSET_ARCH}.tar.gz"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "下载 ${REPO} ${TAG} (${ASSET_ARCH})..."
 curl -fsSL "${BASE_URL}/${TAR_NAME}" -o "${TMP_DIR}/${TAR_NAME}"
 curl -fsSL "${BASE_URL}/${TAR_NAME}.sha256" -o "${TMP_DIR}/${TAR_NAME}.sha256"
-(cd "$TMP_DIR" && sha256sum -c "${TAR_NAME}.sha256")
+
+EXPECTED_HASH="$(awk '{print $1}' "${TMP_DIR}/${TAR_NAME}.sha256")"
+echo "${EXPECTED_HASH}  ${TMP_DIR}/${TAR_NAME}" | sha256sum -c -
 
 mkdir -p "${INSTALL_DIR}"/{bin,data/certs,data/backups,templates,runtime,logs}
 tar -xzf "${TMP_DIR}/${TAR_NAME}" -C "${INSTALL_DIR}/bin"
