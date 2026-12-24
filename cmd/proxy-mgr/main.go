@@ -91,9 +91,42 @@ func runDaemon() {
 	}
 }
 
+func restartUnitIfActive(unit string) {
+	if exec.Command("systemctl", "is-active", "--quiet", unit).Run() != nil {
+		return
+	}
+	if out, err := exec.Command("systemctl", "restart", unit).CombinedOutput(); err != nil {
+		fmt.Printf("重启 %s 失败: %v (%s)\n", unit, err, strings.TrimSpace(string(out)))
+	} else {
+		fmt.Printf("已重启 %s\n", unit)
+	}
+}
+
+func restartEnabledCores(st *config.State) {
+	needXray := false
+	needSingBox := false
+	for _, n := range st.Nodes {
+		if !n.Enabled {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(n.Core)) {
+		case "xray":
+			needXray = true
+		case "sing-box", "singbox":
+			needSingBox = true
+		}
+	}
+	if needXray {
+		restartUnitIfActive("proxy-mgr-xray.service")
+	}
+	if needSingBox {
+		restartUnitIfActive("proxy-mgr-singbox.service")
+	}
+}
+
 func menuCore(r *bufio.Reader, st *config.State) {
 	fmt.Printf("状态 -> xray: %s | sing-box: %s\n", core.Status("xray"), core.Status("sing-box"))
-	fmt.Println("a) 安装/更新 Xray  b) 安装/更新 sing-box  c) 卸载 Xray  d) 卸载 sing-box")
+	fmt.Println("a) 安装/更新 Xray  b) 安装/更新 sing-box  c) 卸载 Xray  d) 卸载 sing-box  e) 重启已启用核心")
 	switch readLine(r, "选择: ") {
 	case "a":
 		mustPrintErr(core.InstallOrUpdate("xray", st.Settings.GHProxy))
@@ -103,6 +136,8 @@ func menuCore(r *bufio.Reader, st *config.State) {
 		mustPrintErr(core.Uninstall("xray"))
 	case "d":
 		mustPrintErr(core.Uninstall("sing-box"))
+	case "e":
+		restartEnabledCores(st)
 	}
 }
 
@@ -125,6 +160,13 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			return
 		}
 		path := readLine(r, "路径(可空): ")
+		xhttpMode := ""
+		if strings.EqualFold(strings.TrimSpace(transport), "xhttp") {
+			xhttpMode = readLine(r, "XHTTP 模式(默认 auto): ")
+			if xhttpMode == "" {
+				xhttpMode = "auto"
+			}
+		}
 		uuidVal := readLine(r, "UUID(可空): ")
 		pwd := readLine(r, "密码(可空): ")
 		listen := "127.0.0.1"
@@ -142,6 +184,7 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			Listen:    listen,
 			Port:      port,
 			Path:      path,
+			XHTTPMode: xhttpMode,
 			Domain:    st.Settings.Domain,
 			UUID:      uuidVal,
 			Password:  pwd,
@@ -149,15 +192,18 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 		st.Nodes = append(st.Nodes, node)
 		mustPrintErr(st.Save())
 		mustPrintErr(nodes.RenderAll(st))
+		restartEnabledCores(st)
 	case "t":
 		idx, err := strconv.Atoi(readLine(r, "节点序号: "))
 		if err == nil && idx >= 0 && idx < len(st.Nodes) {
 			st.Nodes[idx].Enabled = !st.Nodes[idx].Enabled
 			mustPrintErr(st.Save())
 			mustPrintErr(nodes.RenderAll(st))
+			restartEnabledCores(st)
 		}
 	case "g":
 		mustPrintErr(nodes.RenderAll(st))
+		restartEnabledCores(st)
 	}
 }
 
@@ -243,6 +289,7 @@ func menuBackup(r *bufio.Reader, st *config.State) {
 		p := readLine(r, "备份文件路径: ")
 		mustPrintErr(backup.RestoreArchive(p))
 		mustPrintErr(nodes.RenderAll(st))
+		restartEnabledCores(st)
 	}
 }
 
