@@ -4,7 +4,19 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/backup"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/cert"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/core"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/diag"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/nodes"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/proxy"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/sub"
 )
 
 var Version = "dev"
@@ -15,30 +27,34 @@ func main() {
 		return
 	}
 
+	st, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载状态失败: %v\n", err)
+		os.Exit(1)
+	}
+
 	reader := bufio.NewReader(os.Stdin)
 	for {
-		printMenu()
-		fmt.Print("请选择 [0-9]: ")
-		input, _ := reader.ReadString('\n')
-		switch strings.TrimSpace(input) {
+		printMenu(st)
+		switch readLine(reader, "请选择 [0-9]: ") {
 		case "1":
-			menuCore(reader)
+			menuCore(reader, st)
 		case "2":
-			menuNodes(reader)
+			menuNodes(reader, st)
 		case "3":
-			menuProxy(reader)
+			menuProxy(reader, st)
 		case "4":
-			menuDirect(reader)
+			menuDirect(reader, st)
 		case "5":
-			menuCert(reader)
+			menuCert(reader, st)
 		case "6":
-			menuSubscription(reader)
+			menuSubscription(st)
 		case "7":
-			menuBackup(reader)
+			menuBackup(reader, st)
 		case "8":
-			menuDiagnostics(reader)
+			menuDiagnostics(reader, st)
 		case "9":
-			menuSettings(reader)
+			menuSettings(reader, st)
 		case "0":
 			fmt.Println("已退出。")
 			return
@@ -48,14 +64,15 @@ func main() {
 	}
 }
 
-func printMenu() {
-	fmt.Printf("\n=== Proxy Manager (%s) ===\n", Version)
+func printMenu(st *config.State) {
+	fmt.Printf("\n=== Proxy Manager (%s) | 反代:%s | 域名:%s ===\n",
+		Version, st.Settings.ReverseProxy, emptyDash(st.Settings.Domain))
 	fmt.Println("1. 核心管理 (Xray / sing-box)")
 	fmt.Println("2. 协议与节点管理")
 	fmt.Println("3. CDN 与反向代理 (Caddy / Nginx)")
-	fmt.Println("4. 直连入口管理 (TCP / UDP / IPv4 / IPv6 / 防火墙)")
-	fmt.Println("5. TLS 证书管理 (Origin CA / ACME)")
-	fmt.Println("6. 分享与订阅 (URI / QR / sing-box / Clash Meta)")
+	fmt.Println("4. 直连入口管理 (端口/冲突/防火墙)")
+	fmt.Println("5. TLS 证书管理")
+	fmt.Println("6. 分享与订阅")
 	fmt.Println("7. 备份与恢复")
 	fmt.Println("8. 诊断与维护")
 	fmt.Println("9. 系统设置")
@@ -63,16 +80,211 @@ func printMenu() {
 }
 
 func runDaemon() {
-	// TODO: 定时证书到期检查、自动备份、核心心跳探测
-	select {}
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		st, err := config.Load()
+		if err == nil && st.Settings.AutoBackup {
+			_, _ = backup.CreateArchive("auto")
+		}
+		<-ticker.C
+	}
 }
 
-func menuCore(r *bufio.Reader)        { fmt.Println("[1] 核心管理: 安装/更新/卸载/状态") }
-func menuNodes(r *bufio.Reader)       { fmt.Println("[2] 协议与节点管理: VLESS/VMess/Trojan/SS/AnyTLS/Hy2/TUIC/ShadowTLS/Naive") }
-func menuProxy(r *bufio.Reader)       { fmt.Println("[3] CDN 与反代: CF域名/Caddy/Nginx/切换/路由/连通性") }
-func menuDirect(r *bufio.Reader)      { fmt.Println("[4] 直连入口: TCP/UDP/双栈/防火墙/端口冲突") }
-func menuCert(r *bufio.Reader)        { fmt.Println("[5] 证书管理: Origin CA/ACME/续期/TLS检查") }
-func menuSubscription(r *bufio.Reader){ fmt.Println("[6] 分享与订阅: VLESS/QR/sing-box/Clash Meta/订阅管理") }
-func menuBackup(r *bufio.Reader)      { fmt.Println("[7] 备份与恢复: 自动/手动/恢复/迁移包") }
-func menuDiagnostics(r *bufio.Reader) { fmt.Println("[8] 诊断与维护: 核心自检/反代校验/CDN/TCP-UDP/日志") }
-func menuSettings(r *bufio.Reader)    { fmt.Println("[9] 系统设置: 域名端口/默认核心/反代/安全策略/升级") }
+func menuCore(r *bufio.Reader, st *config.State) {
+	fmt.Printf("状态 -> xray: %s | sing-box: %s\n", core.Status("xray"), core.Status("sing-box"))
+	fmt.Println("a) 安装/更新 Xray  b) 安装/更新 sing-box  c) 卸载 Xray  d) 卸载 sing-box")
+	switch readLine(r, "选择: ") {
+	case "a":
+		mustPrintErr(core.InstallOrUpdate("xray", st.Settings.GHProxy))
+	case "b":
+		mustPrintErr(core.InstallOrUpdate("sing-box", st.Settings.GHProxy))
+	case "c":
+		mustPrintErr(core.Uninstall("xray"))
+	case "d":
+		mustPrintErr(core.Uninstall("sing-box"))
+	}
+}
+
+func menuNodes(r *bufio.Reader, st *config.State) {
+	fmt.Printf("当前节点数: %d\n", len(st.Nodes))
+	for i, n := range st.Nodes {
+		fmt.Printf("  [%d] %s (%s/%s, %s:%d, enabled=%v)\n", i, n.Name, n.Core, n.Protocol, n.Mode, n.Port, n.Enabled)
+	}
+	fmt.Println("a) 添加节点  t) 切换启用状态  g) 重新渲染核心配置")
+	switch readLine(r, "选择: ") {
+	case "a":
+		name := readLine(r, "节点名称: ")
+		proto := readLine(r, "协议 (vless/hysteria2/tuic/anytls/trojan/vmess/shadowsocks): ")
+		coreName := readLine(r, "核心 (xray/sing-box): ")
+		mode := readLine(r, "模式 (cdn/direct): ")
+		transport := readLine(r, "传输 (xhttp/grpc/ws/tcp/udp): ")
+		port, _ := strconv.Atoi(readLine(r, "端口: "))
+		if st.CheckPortConflict(port, "") {
+			fmt.Println("端口已被已启用节点占用。")
+			return
+		}
+		path := readLine(r, "路径(可空): ")
+		uuidVal := readLine(r, "UUID(可空): ")
+		pwd := readLine(r, "密码(可空): ")
+		listen := "127.0.0.1"
+		if mode == "direct" {
+			listen = "::"
+		}
+		node := config.Node{
+			ID:        fmt.Sprintf("n-%d", time.Now().Unix()),
+			Name:      name,
+			Protocol:  proto,
+			Core:      coreName,
+			Mode:      mode,
+			Transport: transport,
+			Enabled:   true,
+			Listen:    listen,
+			Port:      port,
+			Path:      path,
+			Domain:    st.Settings.Domain,
+			UUID:      uuidVal,
+			Password:  pwd,
+		}
+		st.Nodes = append(st.Nodes, node)
+		mustPrintErr(st.Save())
+		mustPrintErr(nodes.RenderAll(st))
+	case "t":
+		idx, err := strconv.Atoi(readLine(r, "节点序号: "))
+		if err == nil && idx >= 0 && idx < len(st.Nodes) {
+			st.Nodes[idx].Enabled = !st.Nodes[idx].Enabled
+			mustPrintErr(st.Save())
+			mustPrintErr(nodes.RenderAll(st))
+		}
+	case "g":
+		mustPrintErr(nodes.RenderAll(st))
+	}
+}
+
+func menuProxy(r *bufio.Reader, st *config.State) {
+	fmt.Println("a) 切换为 Caddy  b) 切换为 Nginx  c) 预览当前反代配置")
+	switch readLine(r, "选择: ") {
+	case "a":
+		mustPrintErr(proxy.Switch(st, "caddy"))
+	case "b":
+		mustPrintErr(proxy.Switch(st, "nginx"))
+	case "c":
+		if st.Settings.ReverseProxy == "nginx" {
+			fmt.Println(proxy.RenderNginx(st))
+		} else {
+			fmt.Println(proxy.RenderCaddy(st))
+		}
+	}
+}
+
+func menuDirect(r *bufio.Reader, st *config.State) {
+	port, _ := strconv.Atoi(readLine(r, "检测端口: "))
+	fmt.Printf("内部冲突: %v\n", st.CheckPortConflict(port, ""))
+	fmt.Println(diag.ListeningSockets())
+}
+
+func menuCert(r *bufio.Reader, st *config.State) {
+	domain := readLine(r, "域名(默认全局): ")
+	if domain == "" {
+		domain = st.Settings.Domain
+	}
+	fmt.Println("a) ACME 申请  b) 触发续期  c) 查看证书有效期")
+	switch readLine(r, "选择: ") {
+	case "a":
+		email := readLine(r, "邮箱: ")
+		info, err := cert.IssueACMEStandalone(domain, email)
+		if err != nil {
+			fmt.Println("失败:", err)
+			return
+		}
+		fmt.Printf("有效=%v 剩余天数=%d\n", info.Valid, info.DaysLeft)
+	case "b":
+		mustPrintErr(cert.RenewAll())
+	case "c":
+		info, err := cert.Inspect(domain, config.CertDir+"/"+domain+"/fullchain.pem", config.CertDir+"/"+domain+"/privkey.pem")
+		if err != nil {
+			fmt.Println("失败:", err)
+			return
+		}
+		fmt.Printf("到期=%s 剩余=%d天\n", info.NotAfter.Format(time.RFC3339), info.DaysLeft)
+	}
+}
+
+func menuSubscription(st *config.State) {
+	fmt.Println("--- 分享链接 ---")
+	for _, l := range sub.BuildShareLinks(st) {
+		fmt.Println(l)
+	}
+	fmt.Println("--- Clash Meta ---")
+	fmt.Println(sub.BuildClashMetaYAML(st))
+	if sb, err := sub.BuildSingBoxOutboundJSON(st); err == nil {
+		fmt.Println("--- sing-box outbounds ---")
+		fmt.Println(sb)
+	}
+}
+
+func menuBackup(r *bufio.Reader, st *config.State) {
+	fmt.Println("a) 手动备份  b) 列出备份  c) 恢复指定备份")
+	switch readLine(r, "选择: ") {
+	case "a":
+		p, err := backup.CreateArchive("manual")
+		if err != nil {
+			fmt.Println("备份失败:", err)
+			return
+		}
+		fmt.Println("已生成:", p)
+	case "b":
+		files, err := backup.ListArchives()
+		mustPrintErr(err)
+		for _, f := range files {
+			fmt.Println(f)
+		}
+	case "c":
+		p := readLine(r, "备份文件路径: ")
+		mustPrintErr(backup.RestoreArchive(p))
+		mustPrintErr(nodes.RenderAll(st))
+	}
+}
+
+func menuDiagnostics(r *bufio.Reader, st *config.State) {
+	fmt.Println(diag.CheckXray())
+	fmt.Println(diag.CheckSingBox())
+	fmt.Println(diag.CheckProxy(st.Settings.ReverseProxy))
+	unit := readLine(r, "查看日志单元(默认 proxy-mgr-xray.service): ")
+	if unit == "" {
+		unit = "proxy-mgr-xray.service"
+	}
+	fmt.Println(diag.TailUnitLogs(unit, 30))
+}
+
+func menuSettings(r *bufio.Reader, st *config.State) {
+	domain := readLine(r, "主域名(留空不变): ")
+	if domain != "" {
+		st.Settings.Domain = domain
+	}
+	gh := readLine(r, "GitHub 加速前缀(留空清空): ")
+	st.Settings.GHProxy = gh
+	if readLine(r, "升级管理器到 latest? (y/N): ") == "y" {
+		_ = exec.Command("bash", "-c", "curl -fsSL https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh -o /tmp/pmgr-up.sh && sed -i 's/\\r$//' /tmp/pmgr-up.sh && bash /tmp/pmgr-up.sh").Run()
+	}
+	mustPrintErr(st.Save())
+}
+
+func readLine(r *bufio.Reader, prompt string) string {
+	fmt.Print(prompt)
+	s, _ := r.ReadString('\n')
+	return strings.TrimSpace(s)
+}
+
+func mustPrintErr(err error) {
+	if err != nil {
+		fmt.Println("错误:", err)
+	}
+}
+
+func emptyDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
