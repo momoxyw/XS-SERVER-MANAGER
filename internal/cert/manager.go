@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/your-org/proxy-mgr/internal/config"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
 
 type CertInfo struct {
