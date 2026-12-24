@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${PROXY_MGR_REPO:-your-org/proxy-mgr}"
+REPO="${PROXY_MGR_REPO:-momoxyw/XS-SERVER-MANAGER}"
 VERSION="${1:-latest}"
 INSTALL_DIR="/opt/proxy-mgr"
 BIN_LINK="/usr/local/bin/proxy-mgr"
