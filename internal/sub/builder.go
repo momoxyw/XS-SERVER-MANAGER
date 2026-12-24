@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/your-org/proxy-mgr/internal/config"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
 
 // BuildShareLinks 生成所有已启用节点的分享链接
