@@ -53,35 +53,38 @@ func shouldSkipVerify(n config.Node) bool {
 	return *n.SkipCertVerify
 }
 
-// BuildShareLinks renders VLESS/VMess/Trojan/Hysteria2 share links, Clash Meta YAML, and sing-box outbounds.
-func BuildShareLinks(st *config.State) string {
-	if st == nil {
-		return ""
+func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port int) {
+	globalDomain := ""
+	if st != nil {
+		globalDomain = strings.TrimSpace(st.Settings.Domain)
 	}
+	mode := strings.ToLower(strings.TrimSpace(n.Mode))
+	host = firstNonEmpty(n.Domain, globalDomain, "127.0.0.1")
+	sni = firstNonEmpty(n.SNI, n.Domain, globalDomain)
+	port = 443
+	if mode != "cdn" && n.Port > 0 {
+		port = n.Port
+	}
+	return host, sni, port
+}
 
+// BuildShareLinks builds VLESS / VMess / Trojan / Hysteria2 share URIs.
+func BuildShareLinks(st *config.State) []string {
+	if st == nil {
+		return nil
+	}
 	globalDomain := strings.TrimSpace(st.Settings.Domain)
-	var shareLines []string
-	var clashProxies []string
-	var clashNames []string
-	var sbOutbounds []singBoxOutbound
+	var links []string
 
 	for _, n := range st.Nodes {
 		if !n.Enabled {
 			continue
 		}
-
 		name := firstNonEmpty(n.Name, "node")
 		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
-		mode := strings.ToLower(strings.TrimSpace(n.Mode))
 		path := normalizePath(n.Path)
-
-		host := firstNonEmpty(n.Domain, globalDomain, "127.0.0.1")
-		sni := firstNonEmpty(n.SNI, n.Domain, globalDomain)
-		port := 443
-		if mode != "cdn" && n.Port > 0 {
-			port = n.Port
-		}
+		host, sni, port := nodeHostSNIPort(st, n)
 		skipVerify := shouldSkipVerify(n)
 
 		switch proto {
@@ -110,69 +113,8 @@ func BuildShareLinks(st *config.State) string {
 					q.Set("host", h)
 				}
 			}
-
-			uri := fmt.Sprintf("vless://%s@%s:%d?%s#%s",
-				n.UUID, host, port, q.Encode(), url.PathEscape(name))
-			shareLines = append(shareLines, uri)
-
-			if transport == "xhttp" {
-				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
-				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
-				clashProxies = append(clashProxies, fmt.Sprintf(
-					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: "xhttp", xhttp-opts: {path: %q, host: %q, mode: %q}}`,
-					name, host, port, n.UUID, skipVerify, sni, path, xhttpHost, xhttpMode,
-				))
-			} else {
-				clashProxies = append(clashProxies, fmt.Sprintf(
-					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: %q}`,
-					name, host, port, n.UUID, skipVerify, sni, transport,
-				))
-			}
-			clashNames = append(clashNames, fmt.Sprintf("%q", name))
-
-			tlsCfg := map[string]interface{}{
-				"enabled":  true,
-				"insecure": skipVerify,
-			}
-			if sni != "" {
-				tlsCfg["server_name"] = sni
-			}
-
-			var trCfg map[string]interface{}
-			switch transport {
-			case "xhttp":
-				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
-				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
-				trCfg = map[string]interface{}{
-					"type": "xhttp",
-					"path": path,
-					"host": xhttpHost,
-					"mode": xhttpMode,
-				}
-			case "httpupgrade", "ws":
-				trCfg = map[string]interface{}{
-					"type": transport,
-					"path": path,
-				}
-				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
-					trCfg["headers"] = map[string]interface{}{"Host": h}
-				}
-			case "grpc":
-				trCfg = map[string]interface{}{
-					"type":         "grpc",
-					"service_name": strings.TrimPrefix(path, "/"),
-				}
-			}
-
-			sbOutbounds = append(sbOutbounds, singBoxOutbound{
-				Type:       "vless",
-				Tag:        name,
-				Server:     host,
-				ServerPort: port,
-				UUID:       n.UUID,
-				TLS:        tlsCfg,
-				Transport:  trCfg,
-			})
+			links = append(links, fmt.Sprintf("vless://%s@%s:%d?%s#%s",
+				n.UUID, host, port, q.Encode(), url.PathEscape(name)))
 
 		case "vmess":
 			q := url.Values{}
@@ -190,14 +132,8 @@ func BuildShareLinks(st *config.State) string {
 					q.Set("host", h)
 				}
 			}
-			uri := fmt.Sprintf("vmess://%s@%s:%d?%s#%s",
-				n.UUID, host, port, q.Encode(), url.PathEscape(name))
-			shareLines = append(shareLines, uri)
-			clashProxies = append(clashProxies, fmt.Sprintf(
-				`- {name: %q, type: vmess, server: %q, port: %d, uuid: %q, alterId: 0, cipher: auto, tls: true, skip-cert-verify: %t, servername: %q}`,
-				name, host, port, n.UUID, skipVerify, sni,
-			))
-			clashNames = append(clashNames, fmt.Sprintf("%q", name))
+			links = append(links, fmt.Sprintf("vmess://%s@%s:%d?%s#%s",
+				n.UUID, host, port, q.Encode(), url.PathEscape(name)))
 
 		case "trojan":
 			q := url.Values{}
@@ -208,15 +144,162 @@ func BuildShareLinks(st *config.State) string {
 			if skipVerify {
 				q.Set("allowInsecure", "1")
 			}
-			uri := fmt.Sprintf("trojan://%s@%s:%d?%s#%s",
-				n.Password, host, port, q.Encode(), url.PathEscape(name))
-			shareLines = append(shareLines, uri)
-			clashProxies = append(clashProxies, fmt.Sprintf(
+			links = append(links, fmt.Sprintf("trojan://%s@%s:%d?%s#%s",
+				n.Password, host, port, q.Encode(), url.PathEscape(name)))
+
+		case "hysteria2":
+			insecureVal := "0"
+			if skipVerify {
+				insecureVal = "1"
+			}
+			links = append(links, fmt.Sprintf("hysteria2://%s@%s:%d?insecure=%s&sni=%s#%s",
+				n.Password, host, port, insecureVal, url.QueryEscape(sni), url.PathEscape(name)))
+		}
+	}
+	return links
+}
+
+// BuildClashMetaYAML builds a Clash Meta proxy snippet with proper indentation and xhttp-opts.
+func BuildClashMetaYAML(st *config.State) string {
+	if st == nil {
+		return ""
+	}
+	globalDomain := strings.TrimSpace(st.Settings.Domain)
+	var proxies []string
+	var names []string
+
+	for _, n := range st.Nodes {
+		if !n.Enabled {
+			continue
+		}
+		name := firstNonEmpty(n.Name, "node")
+		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		transport := strings.ToLower(strings.TrimSpace(n.Transport))
+		path := normalizePath(n.Path)
+		host, sni, port := nodeHostSNIPort(st, n)
+		skipVerify := shouldSkipVerify(n)
+
+		switch proto {
+		case "vless":
+			if transport == "xhttp" {
+				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
+				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: "xhttp", xhttp-opts: {path: %q, host: %q, mode: %q}}`,
+					name, host, port, n.UUID, skipVerify, sni, path, xhttpHost, xhttpMode,
+				))
+			} else {
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: %q}`,
+					name, host, port, n.UUID, skipVerify, sni, transport,
+				))
+			}
+			names = append(names, fmt.Sprintf("%q", name))
+
+		case "vmess":
+			proxies = append(proxies, fmt.Sprintf(
+				`- {name: %q, type: vmess, server: %q, port: %d, uuid: %q, alterId: 0, cipher: auto, tls: true, skip-cert-verify: %t, servername: %q}`,
+				name, host, port, n.UUID, skipVerify, sni,
+			))
+			names = append(names, fmt.Sprintf("%q", name))
+
+		case "trojan":
+			proxies = append(proxies, fmt.Sprintf(
 				`- {name: %q, type: trojan, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
 				name, host, port, n.Password, skipVerify, sni,
 			))
-			clashNames = append(clashNames, fmt.Sprintf("%q", name))
-			sbOutbounds = append(sbOutbounds, singBoxOutbound{
+			names = append(names, fmt.Sprintf("%q", name))
+
+		case "hysteria2":
+			proxies = append(proxies, fmt.Sprintf(
+				`- {name: %q, type: hysteria2, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
+				name, host, port, n.Password, skipVerify, sni,
+			))
+			names = append(names, fmt.Sprintf("%q", name))
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("proxies:\n")
+	for _, p := range proxies {
+		b.WriteString(p + "\n")
+	}
+	b.WriteString("proxy-groups:\n")
+	b.WriteString("  - name: PROXY\n")
+	b.WriteString("    type: select\n")
+	b.WriteString("    proxies:\n")
+	for _, cn := range names {
+		b.WriteString("      - " + cn + "\n")
+	}
+	b.WriteString("      - DIRECT\n")
+	return b.String()
+}
+
+// BuildSingBoxOutboundJSON builds sing-box outbounds preserving xhttp transport and tls.insecure.
+func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
+	if st == nil {
+		return "{}", nil
+	}
+	globalDomain := strings.TrimSpace(st.Settings.Domain)
+	var outbounds []singBoxOutbound
+	var tags []string
+
+	for _, n := range st.Nodes {
+		if !n.Enabled {
+			continue
+		}
+		name := firstNonEmpty(n.Name, "node")
+		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		transport := strings.ToLower(strings.TrimSpace(n.Transport))
+		path := normalizePath(n.Path)
+		host, sni, port := nodeHostSNIPort(st, n)
+		skipVerify := shouldSkipVerify(n)
+
+		switch proto {
+		case "vless":
+			tlsCfg := map[string]interface{}{
+				"enabled":  true,
+				"insecure": skipVerify,
+			}
+			if sni != "" {
+				tlsCfg["server_name"] = sni
+			}
+			var trCfg map[string]interface{}
+			switch transport {
+			case "xhttp":
+				trCfg = map[string]interface{}{
+					"type": "xhttp",
+					"path": path,
+					"host": firstNonEmpty(n.Domain, globalDomain, host),
+					"mode": firstNonEmpty(n.XHTTPMode, "auto"),
+				}
+			case "httpupgrade", "ws":
+				trCfg = map[string]interface{}{
+					"type": transport,
+					"path": path,
+				}
+				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+					trCfg["headers"] = map[string]interface{}{"Host": h}
+				}
+			case "grpc":
+				trCfg = map[string]interface{}{
+					"type":         "grpc",
+					"service_name": strings.TrimPrefix(path, "/"),
+				}
+			}
+			outbounds = append(outbounds, singBoxOutbound{
+				Type:       "vless",
+				Tag:        name,
+				Server:     host,
+				ServerPort: port,
+				UUID:       n.UUID,
+				TLS:        tlsCfg,
+				Transport:  trCfg,
+			})
+			tags = append(tags, name)
+
+		case "trojan":
+			outbounds = append(outbounds, singBoxOutbound{
 				Type:       "trojan",
 				Tag:        name,
 				Server:     host,
@@ -228,59 +311,22 @@ func BuildShareLinks(st *config.State) string {
 					"server_name": sni,
 				},
 			})
-
-		case "hysteria2":
-			insecureVal := "0"
-			if skipVerify {
-				insecureVal = "1"
-			}
-			uri := fmt.Sprintf("hysteria2://%s@%s:%d?insecure=%s&sni=%s#%s",
-				n.Password, host, port, insecureVal, url.QueryEscape(sni), url.PathEscape(name))
-			shareLines = append(shareLines, uri)
-			clashProxies = append(clashProxies, fmt.Sprintf(
-				`- {name: %q, type: hysteria2, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
-				name, host, port, n.Password, skipVerify, sni,
-			))
-			clashNames = append(clashNames, fmt.Sprintf("%q", name))
+			tags = append(tags, name)
 		}
 	}
 
-	var clashYAML strings.Builder
-	clashYAML.WriteString("proxies:\n")
-	for _, p := range clashProxies {
-		clashYAML.WriteString(p + "\n")
+	selectorOutbounds := append(append([]string{}, tags...), "direct")
+	all := append([]singBoxOutbound{
+		{
+			Type:      "selector",
+			Tag:       "proxy",
+			Outbounds: selectorOutbounds,
+		},
+	}, outbounds...)
+
+	raw, err := json.MarshalIndent(singBoxSubDoc{Outbounds: all}, "", "  ")
+	if err != nil {
+		return "", err
 	}
-	clashYAML.WriteString("proxy-groups:\n")
-	clashYAML.WriteString("  - name: PROXY\n")
-	clashYAML.WriteString("    type: select\n")
-	clashYAML.WriteString("    proxies:\n")
-	for _, cn := range clashNames {
-		clashYAML.WriteString("      - " + cn + "\n")
-	}
-	clashYAML.WriteString("      - DIRECT\n")
-
-	selectorOutbounds := make([]string, 0, len(sbOutbounds)+1)
-	for _, o := range sbOutbounds {
-		selectorOutbounds = append(selectorOutbounds, o.Tag)
-	}
-	selectorOutbounds = append(selectorOutbounds, "direct")
-
-	outbounds := make([]singBoxOutbound, 0, len(sbOutbounds)+1)
-	outbounds = append(outbounds, singBoxOutbound{
-		Type:      "selector",
-		Tag:       "proxy",
-		Outbounds: selectorOutbounds,
-	})
-	outbounds = append(outbounds, sbOutbounds...)
-
-	sbJSON, _ := json.MarshalIndent(singBoxSubDoc{Outbounds: outbounds}, "", "  ")
-
-	var out strings.Builder
-	out.WriteString("--- 分享链接 ---\n")
-	out.WriteString(strings.Join(shareLines, "\n") + "\n")
-	out.WriteString("--- Clash Meta ---\n")
-	out.WriteString(clashYAML.String() + "\n")
-	out.WriteString("--- sing-box outbounds ---\n")
-	out.WriteString(string(sbJSON))
-	return out.String()
+	return string(raw), nil
 }
