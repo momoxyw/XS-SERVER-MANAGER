@@ -1,3 +1,3 @@
-module github.com/your-org/proxy-mgr
+module github.com/momoxyw/XS-SERVER-MANAGER
 
 go 1.23
