@@ -28,8 +28,8 @@ type singBoxSubDoc struct {
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+		if s := strings.TrimSpace(v); s != "" {
+			return s
 		}
 	}
 	return ""
@@ -46,36 +46,43 @@ func normalizePath(p string) string {
 	return p
 }
 
-// BuildShareLinks renders VLESS share links, Clash Meta YAML snippets, and sing-box outbounds.
-func BuildShareLinks(cfg config.Config) string {
-	domain := strings.TrimSpace(cfg.Domain)
+func shouldSkipVerify(n config.Node) bool {
+	if n.SkipCertVerify == nil {
+		return true
+	}
+	return *n.SkipCertVerify
+}
+
+// BuildShareLinks renders VLESS/VMess/Trojan/Hysteria2 share links, Clash Meta YAML, and sing-box outbounds.
+func BuildShareLinks(st *config.State) string {
+	if st == nil {
+		return ""
+	}
+
+	globalDomain := strings.TrimSpace(st.Settings.Domain)
 	var shareLines []string
 	var clashProxies []string
 	var clashNames []string
 	var sbOutbounds []singBoxOutbound
 
-	for _, n := range cfg.Nodes {
-		name := strings.TrimSpace(n.Name)
-		if name == "" {
-			name = "node"
+	for _, n := range st.Nodes {
+		if !n.Enabled {
+			continue
 		}
+
+		name := firstNonEmpty(n.Name, "node")
 		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		mode := strings.ToLower(strings.TrimSpace(n.Mode))
 		path := normalizePath(n.Path)
 
-		host := domain
-		if host == "" {
-			host = "127.0.0.1"
-		}
-		sni := domain
+		host := firstNonEmpty(n.Domain, globalDomain, "127.0.0.1")
+		sni := firstNonEmpty(n.SNI, n.Domain, globalDomain)
 		port := 443
 		if mode != "cdn" && n.Port > 0 {
 			port = n.Port
 		}
-
-		// 默认跳过证书验证（可按需在 Node 字段扩展关闭）
-		skipVerify := true
+		skipVerify := shouldSkipVerify(n)
 
 		switch proto {
 		case "vless":
@@ -92,15 +99,15 @@ func BuildShareLinks(cfg config.Config) string {
 				q.Set("type", transport)
 			}
 			if transport == "xhttp" {
-				xhttpHost := firstNonEmpty(domain, host)
+				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
 				q.Set("host", xhttpHost)
 				q.Set("path", path)
 				q.Set("mode", xhttpMode)
 			} else if path != "/" || transport == "ws" || transport == "httpupgrade" {
 				q.Set("path", path)
-				if domain != "" {
-					q.Set("host", domain)
+				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+					q.Set("host", h)
 				}
 			}
 
@@ -108,9 +115,8 @@ func BuildShareLinks(cfg config.Config) string {
 				n.UUID, host, port, q.Encode(), url.PathEscape(name))
 			shareLines = append(shareLines, uri)
 
-			// Clash Meta
 			if transport == "xhttp" {
-				xhttpHost := firstNonEmpty(domain, host)
+				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
 				clashProxies = append(clashProxies, fmt.Sprintf(
 					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: "xhttp", xhttp-opts: {path: %q, host: %q, mode: %q}}`,
@@ -124,7 +130,6 @@ func BuildShareLinks(cfg config.Config) string {
 			}
 			clashNames = append(clashNames, fmt.Sprintf("%q", name))
 
-			// sing-box outbound
 			tlsCfg := map[string]interface{}{
 				"enabled":  true,
 				"insecure": skipVerify,
@@ -136,7 +141,7 @@ func BuildShareLinks(cfg config.Config) string {
 			var trCfg map[string]interface{}
 			switch transport {
 			case "xhttp":
-				xhttpHost := firstNonEmpty(domain, host)
+				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
 				trCfg = map[string]interface{}{
 					"type": "xhttp",
@@ -149,8 +154,8 @@ func BuildShareLinks(cfg config.Config) string {
 					"type": transport,
 					"path": path,
 				}
-				if domain != "" {
-					trCfg["headers"] = map[string]interface{}{"Host": domain}
+				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+					trCfg["headers"] = map[string]interface{}{"Host": h}
 				}
 			case "grpc":
 				trCfg = map[string]interface{}{
@@ -181,8 +186,8 @@ func BuildShareLinks(cfg config.Config) string {
 			if transport != "" {
 				q.Set("type", transport)
 				q.Set("path", path)
-				if domain != "" {
-					q.Set("host", domain)
+				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+					q.Set("host", h)
 				}
 			}
 			uri := fmt.Sprintf("vmess://%s@%s:%d?%s#%s",
@@ -225,8 +230,12 @@ func BuildShareLinks(cfg config.Config) string {
 			})
 
 		case "hysteria2":
-			uri := fmt.Sprintf("hysteria2://%s@%s:%d?insecure=1&sni=%s#%s",
-				n.Password, host, port, url.QueryEscape(sni), url.PathEscape(name))
+			insecureVal := "0"
+			if skipVerify {
+				insecureVal = "1"
+			}
+			uri := fmt.Sprintf("hysteria2://%s@%s:%d?insecure=%s&sni=%s#%s",
+				n.Password, host, port, insecureVal, url.QueryEscape(sni), url.PathEscape(name))
 			shareLines = append(shareLines, uri)
 			clashProxies = append(clashProxies, fmt.Sprintf(
 				`- {name: %q, type: hysteria2, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
@@ -250,21 +259,21 @@ func BuildShareLinks(cfg config.Config) string {
 	}
 	clashYAML.WriteString("      - DIRECT\n")
 
-	selectorOut := []singBoxOutbound{
-		{
-			Type:      "selector",
-			Tag:       "proxy",
-			Outbounds: append(append([]string{}, func() []string {
-				var tags []string
-				for _, o := range sbOutbounds {
-					tags = append(tags, o.Tag)
-				}
-				return tags
-			}()...), "direct"),
-		},
+	selectorOutbounds := make([]string, 0, len(sbOutbounds)+1)
+	for _, o := range sbOutbounds {
+		selectorOutbounds = append(selectorOutbounds, o.Tag)
 	}
-	doc := singBoxSubDoc{Outbounds: append(selectorOut, sbOutbounds...)}
-	sbJSON, _ := json.MarshalIndent(doc, "", "  ")
+	selectorOutbounds = append(selectorOutbounds, "direct")
+
+	outbounds := make([]singBoxOutbound, 0, len(sbOutbounds)+1)
+	outbounds = append(outbounds, singBoxOutbound{
+		Type:      "selector",
+		Tag:       "proxy",
+		Outbounds: selectorOutbounds,
+	})
+	outbounds = append(outbounds, sbOutbounds...)
+
+	sbJSON, _ := json.MarshalIndent(singBoxSubDoc{Outbounds: outbounds}, "", "  ")
 
 	var out strings.Builder
 	out.WriteString("--- 分享链接 ---\n")
