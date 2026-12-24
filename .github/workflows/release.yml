@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -27,10 +28,11 @@ jobs:
           CGO_ENABLED: 0
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME}" -o dist/proxy-mgr ./cmd/proxy-mgr
+          go build -trimpath -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME:-dev}" -o dist/proxy-mgr ./cmd/proxy-mgr
           tar -czf "proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" -C dist proxy-mgr
           sha256sum "proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" > "proxy-mgr-linux-${{ matrix.goarch }}.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.goarch }}
           path: |
@@ -45,6 +47,8 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.1.0-test' }}
           files: artifacts/*
