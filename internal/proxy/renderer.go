@@ -6,7 +6,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/your-org/proxy-mgr/internal/config"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
 
 func RenderCaddy(s *config.State) string {
