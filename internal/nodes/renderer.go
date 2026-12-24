@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/your-org/proxy-mgr/internal/config"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
 
 // RenderAll 根据 state.json 重新生成 Xray 与 sing-box 运行配置
