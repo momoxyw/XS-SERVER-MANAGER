@@ -16,32 +16,49 @@ jobs:
       matrix:
         goarch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v5
+      - name: Download source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${GITHUB_REF_NAME:-main}"
+          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/tarball/${REF}" -o src.tar.gz
+          mkdir -p src
+          tar -xzf src.tar.gz -C src --strip-components=1
+          cd src
+          echo "REPO_DIR=$(pwd)" >> "$GITHUB_ENV"
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-          cache: true
+          cache: false
+
       - name: Build binary
         env:
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
         run: |
+          set -euo pipefail
+          cd "$REPO_DIR"
           mkdir -p dist
           go build -trimpath -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME:-dev}" -o dist/proxy-mgr ./cmd/proxy-mgr
-          tar -czf "proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" -C dist proxy-mgr
-          sha256sum "proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" > "proxy-mgr-linux-${{ matrix.goarch }}.tar.gz.sha256"
+          tar -czf "${GITHUB_WORKSPACE}/proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" -C dist proxy-mgr
+          sha256sum "${GITHUB_WORKSPACE}/proxy-mgr-linux-${{ matrix.goarch }}.tar.gz" > "${GITHUB_WORKSPACE}/proxy-mgr-linux-${{ matrix.goarch }}.tar.gz.sha256"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.goarch }}
           path: |
-            proxy-mgr-linux-${{ matrix.goarch }}.tar.gz
-            proxy-mgr-linux-${{ matrix.goarch }}.tar.gz.sha256
+            proxy-mgr-linux-*.tar.gz
+            proxy-mgr-linux-*.tar.gz.sha256
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -50,5 +67,4 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.1.0-test' }}
           files: artifacts/*
