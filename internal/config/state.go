@@ -8,13 +8,13 @@ import (
 )
 
 const (
-	BaseDir     = "/opt/proxy-mgr"
-	BinDir      = BaseDir + "/bin"
-	DataDir     = BaseDir + "/data"
-	CertDir     = DataDir + "/certs"
-	BackupDir   = DataDir + "/backups"
-	RuntimeDir  = BaseDir + "/runtime"
-	StatePath   = DataDir + "/state.json"
+	BaseDir    = "/opt/proxy-mgr"
+	BinDir     = BaseDir + "/bin"
+	DataDir    = BaseDir + "/data"
+	CertDir    = DataDir + "/certs"
+	BackupDir  = DataDir + "/backups"
+	RuntimeDir = BaseDir + "/runtime"
+	StatePath  = DataDir + "/state.json"
 )
 
 type State struct {
@@ -43,19 +43,21 @@ type Node struct {
 	Enabled   bool   `json:"enabled"`
 
 	// 监听与入口
-	Listen    string `json:"listen"`     // 127.0.0.1 (CDN) | :: 或 0.0.0.0 (直连)
-	Port      int    `json:"port"`       // 内部回源端口或直连公网端口
-	Path      string `json:"path"`       // XHTTP/WS/gRPC 路径
-	Domain    string `json:"domain"`     // 节点域名 (直连域名或 CF 域名)
-	SNI       string `json:"sni"`        // TLS SNI
+	Listen    string `json:"listen"`      // 127.0.0.1 (CDN) | :: 或 0.0.0.0 (直连)
+	Port      int    `json:"port"`        // 内部回源端口或直连公网端口
+	Path      string `json:"path"`        // XHTTP/WS/gRPC 路径
+	XHTTPMode string `json:"xhttp_mode"`  // auto | packet-up | stream-one 等
+	Domain    string `json:"domain"`      // 节点域名 (直连域名或 CF 域名)
+	SNI       string `json:"sni"`         // TLS SNI
 
 	// 认证与 TLS
-	UUID      string `json:"uuid"`
-	Password  string `json:"password"`
-	Method    string `json:"method"`     // SS 加密方式
-	TLSType   string `json:"tls_type"`   // none | origin_ca | acme
-	CertFile  string `json:"cert_file"`
-	KeyFile   string `json:"key_file"`
+	UUID           string `json:"uuid"`
+	Password       string `json:"password"`
+	Method         string `json:"method"`           // SS 加密方式
+	TLSType        string `json:"tls_type"`         // none | origin_ca | acme
+	SkipCertVerify *bool  `json:"skip_cert_verify"` // nil 时默认跳过验证
+	CertFile       string `json:"cert_file"`
+	KeyFile        string `json:"key_file"`
 }
 
 func DefaultState() *State {
