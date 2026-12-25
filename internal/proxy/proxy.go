@@ -27,11 +27,14 @@ func normalizeProxyPath(p string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
+	p = strings.TrimRight(p, "/")
+	p = strings.TrimRight(p, "*")
 	return strings.TrimRight(p, "/")
 }
 
 func caddyPathMatcher(path string) string {
-	if path == "" || path == "/" {
+	path = normalizeProxyPath(path)
+	if path == "" {
 		return "/*"
 	}
 	return fmt.Sprintf("%s %s/*", path, path)
