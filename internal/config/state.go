@@ -40,6 +40,14 @@ type Node struct {
 	Core      string `json:"core"`      // xray | sing-box
 	Transport string `json:"transport"` // xhttp, grpc, ws, tcp, udp
 	Mode      string `json:"mode"`      // cdn | direct
+	Security          string `json:"security"`
+	Flow              string `json:"flow"`
+	RealityDest       string `json:"reality_dest"`
+	RealityServerName string `json:"reality_server_name"`
+	RealityPrivateKey string `json:"reality_private_key"`
+	RealityPublicKey  string `json:"reality_public_key"`
+	RealityShortID    string `json:"reality_short_id"
+	Fingerprint       string `json:"fingerprint"`
 	Enabled   bool   `json:"enabled"`
 
 	// 监听与入口
