@@ -155,11 +155,9 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 				fmt.Fprintf(&b, "\t@%s path /%s /%s/*\n\thandle @%s {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
 					matcher, svc, svc, matcher, n.Port)
 			case "xhttp":
-				// 保留完整路径并以 h2c 透传给后端（不使用 handle_path 剥离前缀）
 				fmt.Fprintf(&b, "\t@%s path %s %s/*\n\thandle @%s {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
 					matcher, path, path, matcher, n.Port)
 			case "ws":
-				// 保留完整路径透传给后端（不使用 handle_path 剥离前缀）
 				fmt.Fprintf(&b, "\t@%s path %s %s/*\n\thandle @%s {\n\t\treverse_proxy 127.0.0.1:%d\n\t}\n",
 					matcher, path, path, matcher, n.Port)
 			}
@@ -220,8 +218,14 @@ func runCmd(name string, args ...string) error {
 	return nil
 }
 
-// Switch 一键切换反代 (caddy | nginx)
-func Switch(s *config.State, target string) error {
+func reloadOrRestart(unit string) error {
+	if err := runCmd("systemctl", "reload", unit); err == nil {
+		return nil
+	}
+	return runCmd("systemctl", "restart", unit)
+}
+
+func applyTarget(s *config.State, target string, switchUnits bool) error {
 	if s == nil {
 		return fmt.Errorf("状态为空")
 	}
@@ -240,16 +244,17 @@ func Switch(s *config.State, target string) error {
 		if err := runCmd("caddy", "validate", "--config", caddyFilePath, "--adapter", "caddyfile"); err != nil {
 			if hadOld {
 				_ = writeFileAtomic(caddyFilePath, oldData, 0o644)
+				_ = reloadOrRestart("caddy")
 			}
 			return fmt.Errorf("Caddyfile 校验失败（已回滚）: %w", err)
 		}
-		_ = exec.Command("systemctl", "disable", "--now", "nginx").Run()
-		if err := runCmd("systemctl", "enable", "--now", "caddy"); err != nil {
-			return err
+		if switchUnits {
+			_ = exec.Command("systemctl", "disable", "--now", "nginx").Run()
+			if err := runCmd("systemctl", "enable", "--now", "caddy"); err != nil {
+				return err
+			}
 		}
-		if err := runCmd("systemctl", "reload", "caddy"); err != nil {
-			return err
-		}
+		return reloadOrRestart("caddy")
 	case "nginx":
 		oldData, readErr := os.ReadFile(nginxConfPath)
 		hadOld := readErr == nil
@@ -261,18 +266,39 @@ func Switch(s *config.State, target string) error {
 		if err := runCmd("nginx", "-t"); err != nil {
 			if hadOld {
 				_ = writeFileAtomic(nginxConfPath, oldData, 0o644)
+				_ = reloadOrRestart("nginx")
 			}
 			return fmt.Errorf("Nginx 配置校验失败（已回滚）: %w", err)
 		}
-		_ = exec.Command("systemctl", "disable", "--now", "caddy").Run()
-		if err := runCmd("systemctl", "enable", "--now", "nginx"); err != nil {
-			return err
+		if switchUnits {
+			_ = exec.Command("systemctl", "disable", "--now", "caddy").Run()
+			if err := runCmd("systemctl", "enable", "--now", "nginx"); err != nil {
+				return err
+			}
 		}
-		if err := runCmd("systemctl", "reload", "nginx"); err != nil {
-			return err
-		}
+		return reloadOrRestart("nginx")
 	default:
 		return fmt.Errorf("不支持的反代类型: %s", target)
+	}
+}
+
+// Sync 按当前已启用的反代设置重新渲染、校验并重载配置（不重复启停互斥服务）。
+func Sync(s *config.State) error {
+	if s == nil {
+		return fmt.Errorf("状态为空")
+	}
+	target := strings.ToLower(strings.TrimSpace(s.Settings.ReverseProxy))
+	if target == "" || target == "none" {
+		return nil
+	}
+	return applyTarget(s, target, false)
+}
+
+// Switch 一键切换反代 (caddy | nginx)
+func Switch(s *config.State, target string) error {
+	target = strings.ToLower(strings.TrimSpace(target))
+	if err := applyTarget(s, target, true); err != nil {
+		return err
 	}
 	s.Settings.ReverseProxy = target
 	return s.Save()
