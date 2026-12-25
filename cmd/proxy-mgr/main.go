@@ -414,6 +414,7 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 		mustPrintErr(st.Save())
 		mustPrintErr(nodes.RenderAll(st))
 		restartEnabledCores(st)
+		mustPrintErr(proxy.Sync(st))
 	case "d":
 		idx, err := strconv.Atoi(readLine(r, "要删除的节点序号: "))
 		if err != nil || idx < 0 || idx >= len(st.Nodes) {
@@ -425,6 +426,7 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 		mustPrintErr(st.Save())
 		mustPrintErr(nodes.RenderAll(st))
 		restartEnabledCores(st)
+		mustPrintErr(proxy.Sync(st))
 		fmt.Printf("已删除节点: %s\n", removed.Name)
 	case "t":
 		idx, err := strconv.Atoi(readLine(r, "节点序号: "))
@@ -433,10 +435,12 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			mustPrintErr(st.Save())
 			mustPrintErr(nodes.RenderAll(st))
 			restartEnabledCores(st)
+			mustPrintErr(proxy.Sync(st))
 		}
 	case "g":
 		mustPrintErr(nodes.RenderAll(st))
 		restartEnabledCores(st)
+		mustPrintErr(proxy.Sync(st))
 	}
 }
 
