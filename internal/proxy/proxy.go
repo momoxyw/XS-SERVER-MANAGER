@@ -77,6 +77,22 @@ func findOriginCertPair() (certFile, keyFile string) {
 	return "", ""
 }
 
+func findNginxCertPair(domain string) (certFile, keyFile string) {
+	if certFile, keyFile := findOriginCertPair(); certFile != "" && keyFile != "" {
+		return certFile, keyFile
+	}
+	if domain != "" {
+		domainCert := filepath.Join(config.CertDir, domain, "fullchain.pem")
+		domainKey := filepath.Join(config.CertDir, domain, "privkey.pem")
+		if _, err1 := os.Stat(domainCert); err1 == nil {
+			if _, err2 := os.Stat(domainKey); err2 == nil {
+				return domainCert, domainKey
+			}
+		}
+	}
+	return filepath.Join(config.CertDir, "fullchain.pem"), filepath.Join(config.CertDir, "privkey.pem")
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -173,8 +189,10 @@ func RenderNginx(s *config.State) string {
 	if s != nil {
 		domain = strings.TrimSpace(s.Settings.Domain)
 	}
+	certFile, keyFile := findNginxCertPair(domain)
+
 	fmt.Fprintf(&b, "server {\n\tlisten 443 ssl http2;\n\tlisten [::]:443 ssl http2;\n\tserver_name %s;\n\n", domain)
-	fmt.Fprintf(&b, "\tssl_certificate %s/fullchain.pem;\n\tssl_certificate_key %s/privkey.pem;\n\n", config.CertDir, config.CertDir)
+	fmt.Fprintf(&b, "\tssl_certificate %s;\n\tssl_certificate_key %s;\n\n", certFile, keyFile)
 
 	if s != nil {
 		seen := make(map[string]struct{})
