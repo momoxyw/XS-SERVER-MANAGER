@@ -31,6 +31,8 @@ type Settings struct {
 	SubPath      string `json:"sub_path"`
 	GHProxy      string `json:"gh_proxy"` // 可选 GitHub 加速前缀
 	AutoBackup   bool   `json:"auto_backup"`
+	ACMEEmail    string `json:"acme_email,omitempty"`
+	CFAPIToken   string `json:"cf_api_token,omitempty"`
 }
 
 type Node struct {
@@ -40,7 +42,7 @@ type Node struct {
 	Core      string `json:"core"`      // xray | sing-box
 	Transport string `json:"transport"` // xhttp, grpc, ws, tcp, udp
 	Mode      string `json:"mode"`      // cdn | direct
-	PQEnabled bool `json:"pq_enabled"`
+	PQEnabled bool   `json:"pq_enabled"`
 
 	Security          string `json:"security"`
 	Flow              string `json:"flow"`
@@ -68,6 +70,12 @@ type Node struct {
 	SkipCertVerify *bool  `json:"skip_cert_verify"` // nil 时默认跳过验证
 	CertFile       string `json:"cert_file"`
 	KeyFile        string `json:"key_file"`
+
+	// sing-box 内置 ACME DNS-01 (Cloudflare)
+	ACMEEnabled bool   `json:"acme_enabled,omitempty"`
+	ACMEDomain  string `json:"acme_domain,omitempty"`
+	ACMEEmail   string `json:"acme_email,omitempty"`
+	CFAPIToken  string `json:"cf_api_token,omitempty"`
 }
 
 func DefaultState() *State {
