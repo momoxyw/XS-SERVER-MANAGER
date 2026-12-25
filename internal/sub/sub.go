@@ -82,10 +82,20 @@ func normalizePath(p string) string {
 
 func normalizeProto(p string) string {
 	p = strings.ToLower(strings.TrimSpace(p))
-	if p == "shdowsocks" || p == "ss" {
+	switch p {
+	case "shdowsocks", "ss":
 		return "shadowsocks"
+	default:
+		return p
 	}
-	return p
+}
+
+func normalizeSSMethod(m string) string {
+	m = strings.TrimSpace(m)
+	if m == "" {
+		return "2022-blake3-aes-256-gcm"
+	}
+	return m
 }
 
 // 默认不跳过证书验证（insecure=false / skip-cert-verify: false），仅当显式配置 skip_cert_verify=true 时才跳过
@@ -165,6 +175,9 @@ func BuildShareLinks(st *config.State) []string {
 
 		switch proto {
 		case "vless":
+			if strings.TrimSpace(n.UUID) == "" {
+				continue
+			}
 			q := url.Values{}
 			q.Set("encryption", "none")
 			if transport != "" {
@@ -223,6 +236,9 @@ func BuildShareLinks(st *config.State) []string {
 				n.UUID, host, port, q.Encode(), url.PathEscape(name)))
 
 		case "vmess":
+			if strings.TrimSpace(n.UUID) == "" {
+				continue
+			}
 			q := url.Values{}
 			q.Set("security", "tls")
 			if sni != "" {
@@ -256,8 +272,9 @@ func BuildShareLinks(st *config.State) []string {
 			if transport != "" && transport != "tcp" {
 				q.Set("type", transport)
 				q.Set("path", path)
-				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
-					q.Set("host", h)
+				wsHost := firstNonEmpty(n.Domain, globalDomain, host)
+				if wsHost != "" {
+					q.Set("host", wsHost)
 				}
 			}
 			links = append(links, fmt.Sprintf("trojan://%s@%s:%d?%s#%s",
@@ -275,7 +292,10 @@ func BuildShareLinks(st *config.State) []string {
 				n.Password, host, port, insecureVal, url.QueryEscape(sni), url.PathEscape(name)))
 
 		case "shadowsocks":
-			method := firstNonEmpty(n.Method, "aes-256-gcm")
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			method := normalizeSSMethod(n.Method)
 			userInfo := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + n.Password))
 			q := url.Values{}
 			if transport == "ws" {
@@ -321,6 +341,9 @@ func BuildClashMetaYAML(st *config.State) string {
 
 		switch proto {
 		case "vless":
+			if strings.TrimSpace(n.UUID) == "" {
+				continue
+			}
 			if sec == "reality" {
 				flow := firstNonEmpty(n.Flow, "xtls-rprx-vision")
 				fp := firstNonEmpty(n.Fingerprint, "chrome")
@@ -350,6 +373,9 @@ func BuildClashMetaYAML(st *config.State) string {
 			names = append(names, fmt.Sprintf("%q", name))
 
 		case "vmess":
+			if strings.TrimSpace(n.UUID) == "" {
+				continue
+			}
 			proxies = append(proxies, fmt.Sprintf(
 				`- {name: %q, type: vmess, server: %q, port: %d, uuid: %q, alterId: 0, cipher: auto, tls: true, skip-cert-verify: %t, servername: %q}`,
 				name, host, port, n.UUID, skipVerify, sni,
@@ -385,7 +411,10 @@ func BuildClashMetaYAML(st *config.State) string {
 			names = append(names, fmt.Sprintf("%q", name))
 
 		case "shadowsocks":
-			method := firstNonEmpty(n.Method, "aes-256-gcm")
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			method := normalizeSSMethod(n.Method)
 			if transport == "ws" {
 				wsHost := firstNonEmpty(n.Domain, globalDomain, host)
 				proxies = append(proxies, fmt.Sprintf(
@@ -441,6 +470,9 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 
 		switch proto {
 		case "vless":
+			if strings.TrimSpace(n.UUID) == "" {
+				continue
+			}
 			tlsCfg := map[string]interface{}{
 				"enabled": true,
 			}
@@ -548,12 +580,15 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 			tags = append(tags, name)
 
 		case "shadowsocks":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
 			outbounds = append(outbounds, singBoxOutbound{
 				Type:       "shadowsocks",
 				Tag:        name,
 				Server:     host,
 				ServerPort: port,
-				Method:     firstNonEmpty(n.Method, "aes-256-gcm"),
+				Method:     normalizeSSMethod(n.Method),
 				Password:   n.Password,
 			})
 			tags = append(tags, name)
