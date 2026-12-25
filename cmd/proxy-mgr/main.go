@@ -144,16 +144,21 @@ func menuCore(r *bufio.Reader, st *config.State) {
 func menuNodes(r *bufio.Reader, st *config.State) {
 	fmt.Printf("当前节点数: %d\n", len(st.Nodes))
 	for i, n := range st.Nodes {
-		fmt.Printf("  [%d] %s (%s/%s, %s:%d, enabled=%v)\n", i, n.Name, n.Core, n.Protocol, n.Mode, n.Port, n.Enabled)
+		sec := n.Security
+		if sec == "" {
+			sec = n.TLSType
+		}
+		fmt.Printf("  [%d] %s (%s/%s/%s, %s:%d, sec=%s, enabled=%v)\n",
+			i, n.Name, n.Core, n.Protocol, n.Transport, n.Mode, n.Port, emptyDash(sec), n.Enabled)
 	}
-	fmt.Println("a) 添加节点  t) 切换启用状态  g) 重新渲染核心配置")
+	fmt.Println("a) 添加节点  d) 删除节点  t) 切换启用状态  g) 重新渲染核心配置")
 	switch readLine(r, "选择: ") {
 	case "a":
 		name := readLine(r, "节点名称: ")
-		proto := readLine(r, "协议 (vless/hysteria2/tuic/anytls/trojan/vmess/shadowsocks): ")
-		coreName := readLine(r, "核心 (xray/sing-box): ")
-		mode := readLine(r, "模式 (cdn/direct): ")
-		transport := readLine(r, "传输 (xhttp/grpc/ws/tcp/udp): ")
+		proto := strings.ToLower(readLine(r, "协议 (vless/hysteria2/tuic/anytls/trojan/vmess/shadowsocks): "))
+		coreName := strings.ToLower(readLine(r, "核心 (xray/sing-box): "))
+		mode := strings.ToLower(readLine(r, "模式 (cdn/direct): "))
+		transport := strings.ToLower(readLine(r, "传输 (xhttp/grpc/ws/tcp/udp): "))
 		port, _ := strconv.Atoi(readLine(r, "端口: "))
 		if st.CheckPortConflict(port, "") {
 			fmt.Println("端口已被已启用节点占用。")
@@ -161,12 +166,41 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 		}
 		path := readLine(r, "路径(可空): ")
 		xhttpMode := ""
-		if strings.EqualFold(strings.TrimSpace(transport), "xhttp") {
+		if transport == "xhttp" {
 			xhttpMode = readLine(r, "XHTTP 模式(默认 auto): ")
 			if xhttpMode == "" {
 				xhttpMode = "auto"
 			}
 		}
+
+		security := strings.ToLower(readLine(r, "安全层 (tls/reality/none, 默认 tls): "))
+		if security == "" {
+			security = "tls"
+		}
+
+		var flow, realityDest, realitySNI, realityPubKey, realityPrivKey, realityShortID, fingerprint string
+		if security == "reality" {
+			flow = readLine(r, "Flow (默认 xtls-rprx-vision): ")
+			if flow == "" {
+				flow = "xtls-rprx-vision"
+			}
+			realityDest = readLine(r, "Reality Dest (默认 www.microsoft.com:443): ")
+			if realityDest == "" {
+				realityDest = "www.microsoft.com:443"
+			}
+			realitySNI = readLine(r, "Reality SNI (默认 www.microsoft.com): ")
+			if realitySNI == "" {
+				realitySNI = "www.microsoft.com"
+			}
+			realityPrivKey = readLine(r, "Reality PrivateKey: ")
+			realityPubKey = readLine(r, "Reality PublicKey: ")
+			realityShortID = readLine(r, "Reality ShortID (可空): ")
+			fingerprint = readLine(r, "Fingerprint (默认 chrome): ")
+			if fingerprint == "" {
+				fingerprint = "chrome"
+			}
+		}
+
 		uuidVal := readLine(r, "UUID(可空): ")
 		pwd := readLine(r, "密码(可空): ")
 		listen := "127.0.0.1"
@@ -174,25 +208,46 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			listen = "::"
 		}
 		node := config.Node{
-			ID:        fmt.Sprintf("n-%d", time.Now().Unix()),
-			Name:      name,
-			Protocol:  proto,
-			Core:      coreName,
-			Mode:      mode,
-			Transport: transport,
-			Enabled:   true,
-			Listen:    listen,
-			Port:      port,
-			Path:      path,
-			XHTTPMode: xhttpMode,
-			Domain:    st.Settings.Domain,
-			UUID:      uuidVal,
-			Password:  pwd,
+			ID:                 fmt.Sprintf("n-%d", time.Now().Unix()),
+			Name:               name,
+			Protocol:           proto,
+			Core:               coreName,
+			Mode:               mode,
+			Transport:          transport,
+			Enabled:            true,
+			Listen:             listen,
+			Port:               port,
+			Path:               path,
+			XHTTPMode:          xhttpMode,
+			Domain:             st.Settings.Domain,
+			SNI:                realitySNI,
+			Security:           security,
+			Flow:               flow,
+			RealityDest:        realityDest,
+			RealityServerName:  realitySNI,
+			RealityPrivateKey:  realityPrivKey,
+			RealityPublicKey:   realityPubKey,
+			RealityShortID:     realityShortID,
+			Fingerprint:        fingerprint,
+			UUID:               uuidVal,
+			Password:           pwd,
 		}
 		st.Nodes = append(st.Nodes, node)
 		mustPrintErr(st.Save())
 		mustPrintErr(nodes.RenderAll(st))
 		restartEnabledCores(st)
+	case "d":
+		idx, err := strconv.Atoi(readLine(r, "要删除的节点序号: "))
+		if err != nil || idx < 0 || idx >= len(st.Nodes) {
+			fmt.Println("序号无效。")
+			return
+		}
+		removed := st.Nodes[idx]
+		st.Nodes = append(st.Nodes[:idx], st.Nodes[idx+1:]...)
+		mustPrintErr(st.Save())
+		mustPrintErr(nodes.RenderAll(st))
+		restartEnabledCores(st)
+		fmt.Printf("已删除节点: %s\n", removed.Name)
 	case "t":
 		idx, err := strconv.Atoi(readLine(r, "节点序号: "))
 		if err == nil && idx >= 0 && idx < len(st.Nodes) {
