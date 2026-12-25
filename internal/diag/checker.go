@@ -1,10 +1,14 @@
 package diag
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
@@ -30,6 +34,105 @@ func CheckProxy(kind string) string {
 	default:
 		return "未知反代类型: " + kind
 	}
+}
+
+func CheckOriginCert() string {
+	candidates := [][2]string{
+		{"/etc/caddy/certs/origin.pem", "/etc/caddy/certs/origin.key"},
+		{filepath.Join(config.CertDir, "origin.pem"), filepath.Join(config.CertDir, "origin.key")},
+	}
+
+	var certPath, keyPath string
+	for _, pair := range candidates {
+		_, errC := os.Stat(pair[0])
+		_, errK := os.Stat(pair[1])
+		if errC == nil || errK == nil {
+			certPath, keyPath = pair[0], pair[1]
+			break
+		}
+	}
+	if certPath == "" && keyPath == "" {
+		return "[SKIP] Origin CA 证书检查: 未找到 origin.pem / origin.key"
+	}
+
+	var lines []string
+	hasFail := false
+
+	certData, err := os.ReadFile(certPath)
+	if err != nil {
+		hasFail = true
+		lines = append(lines, fmt.Sprintf("证书读取失败 (%s): %v", certPath, err))
+	} else {
+		certInfo, modeErr := inspectFileMode(certPath)
+		block, _ := pem.Decode(certData)
+		if block == nil {
+			hasFail = true
+			lines = append(lines, fmt.Sprintf("证书 PEM 解析失败 (%s, %s)", certPath, certInfo))
+		} else if x509Cert, err := x509.ParseCertificate(block.Bytes); err != nil {
+			hasFail = true
+			lines = append(lines, fmt.Sprintf("证书 X.509 解析失败 (%s, %s): %v", certPath, certInfo, err))
+		} else {
+			daysLeft := int(time.Until(x509Cert.NotAfter).Hours() / 24)
+			status := "正常"
+			if time.Now().After(x509Cert.NotAfter) {
+				hasFail = true
+				status = "已过期"
+			} else if daysLeft <= 30 {
+				status = "即将到期"
+			}
+			line := fmt.Sprintf("证书 %s (%s): 到期=%s, 剩余=%d天 [%s]",
+				certPath, certInfo, x509Cert.NotAfter.Format(time.RFC3339), daysLeft, status)
+			if modeErr != nil {
+				line += " (" + modeErr.Error() + ")"
+			}
+			lines = append(lines, line)
+		}
+	}
+
+	keyInfo, keyErr := os.Stat(keyPath)
+	if keyErr != nil {
+		hasFail = true
+		lines = append(lines, fmt.Sprintf("私钥状态失败 (%s): %v", keyPath, keyErr))
+	} else {
+		perm := keyInfo.Mode().Perm()
+		keyMsg := fmt.Sprintf("私钥 %s: 权限=%04o, 大小=%dB", keyPath, perm, keyInfo.Size())
+		if keyInfo.Size() == 0 {
+			hasFail = true
+			keyMsg += " [空文件]"
+		}
+		if f, err := os.Open(keyPath); err != nil {
+			hasFail = true
+			keyMsg += fmt.Sprintf(" [不可读: %v]", err)
+		} else {
+			_ = f.Close()
+			keyMsg += " [可读]"
+		}
+		if perm&0o004 != 0 {
+			keyMsg += " [警告: 其他用户可读，建议 0600/0640]"
+		}
+		lines = append(lines, keyMsg)
+	}
+
+	prefix := "[OK]"
+	if hasFail {
+		prefix = "[FAIL]"
+	}
+	return prefix + " Origin CA 证书检查\n" + strings.Join(lines, "\n")
+}
+
+func inspectFileMode(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "权限未知", err
+	}
+	perm := info.Mode().Perm()
+	desc := fmt.Sprintf("权限=%04o", perm)
+	if f, err := os.Open(path); err != nil {
+		return desc + ", 不可读", err
+	} else {
+		_ = f.Close()
+	}
+	return desc + ", 可读", nil
 }
 
 func ListeningSockets() string {
