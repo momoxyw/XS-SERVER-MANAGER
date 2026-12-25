@@ -40,6 +40,7 @@ type Node struct {
 	Core      string `json:"core"`      // xray | sing-box
 	Transport string `json:"transport"` // xhttp, grpc, ws, tcp, udp
 	Mode      string `json:"mode"`      // cdn | direct
+	PQEnabled bool `json:"pq_enabled"`
 
 	Security          string `json:"security"`
 	Flow              string `json:"flow"`
