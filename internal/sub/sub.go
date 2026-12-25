@@ -19,6 +19,8 @@ type singBoxOutbound struct {
 	Server     string                 `json:"server,omitempty"`
 	ServerPort int                    `json:"server_port,omitempty"`
 	UUID       string                 `json:"uuid,omitempty"`
+	Security   string                 `json:"security,omitempty"`
+	AlterID    int                    `json:"alter_id,omitempty"`
 	Password   string                 `json:"password,omitempty"`
 	Method     string                 `json:"method,omitempty"`
 	Flow       string                 `json:"flow,omitempty"`
@@ -153,6 +155,19 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 	return host, sni, port
 }
 
+func uniqueTag(base string, used map[string]int) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "node"
+	}
+	count := used[base]
+	used[base] = count + 1
+	if count == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s-%d", base, count+1)
+}
+
 // BuildShareLinks builds VLESS / VMess / Trojan / Hysteria2 / Shadowsocks share URIs.
 func BuildShareLinks(st *config.State) []string {
 	if st == nil {
@@ -247,7 +262,7 @@ func BuildShareLinks(st *config.State) []string {
 			if skipVerify {
 				q.Set("allowInsecure", "1")
 			}
-			if transport != "" {
+			if transport != "" && transport != "tcp" {
 				q.Set("type", transport)
 				q.Set("path", path)
 				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
@@ -325,12 +340,13 @@ func BuildClashMetaYAML(st *config.State) string {
 	globalDomain := strings.TrimSpace(st.Settings.Domain)
 	var proxies []string
 	var names []string
+	used := map[string]int{}
 
 	for _, n := range st.Nodes {
 		if !n.Enabled {
 			continue
 		}
-		name := firstNonEmpty(n.Name, "node")
+		name := uniqueTag(firstNonEmpty(n.Name, "node"), used)
 		proto := normalizeProto(n.Protocol)
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
@@ -366,7 +382,7 @@ func BuildClashMetaYAML(st *config.State) string {
 			} else {
 				proxies = append(proxies, fmt.Sprintf(
 					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: %q}`,
-					name, host, port, n.UUID, skipVerify, sni, transport,
+					name, host, port, n.UUID, skipVerify, sni, firstNonEmpty(transport, "tcp"),
 				))
 			}
 			names = append(names, fmt.Sprintf("%q", name))
@@ -375,10 +391,18 @@ func BuildClashMetaYAML(st *config.State) string {
 			if strings.TrimSpace(n.UUID) == "" {
 				continue
 			}
-			proxies = append(proxies, fmt.Sprintf(
-				`- {name: %q, type: vmess, server: %q, port: %d, uuid: %q, alterId: 0, cipher: auto, tls: true, skip-cert-verify: %t, servername: %q}`,
-				name, host, port, n.UUID, skipVerify, sni,
-			))
+			if transport == "ws" {
+				wsHost := firstNonEmpty(n.Domain, globalDomain, host)
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: vmess, server: %q, port: %d, uuid: %q, alterId: 0, cipher: auto, tls: true, skip-cert-verify: %t, servername: %q, network: "ws", ws-opts: {path: %q, headers: {Host: %q}}}`,
+					name, host, port, n.UUID, skipVerify, sni, path, wsHost,
+				))
+			} else {
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: vmess, server: %q, port: %d, uuid: %q, alterId: 0, cipher: auto, tls: true, skip-cert-verify: %t, servername: %q}`,
+					name, host, port, n.UUID, skipVerify, sni,
+				))
+			}
 			names = append(names, fmt.Sprintf("%q", name))
 
 		case "trojan":
@@ -454,12 +478,13 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 	globalDomain := strings.TrimSpace(st.Settings.Domain)
 	var outbounds []singBoxOutbound
 	var tags []string
+	used := map[string]int{}
 
 	for _, n := range st.Nodes {
 		if !n.Enabled {
 			continue
 		}
-		name := firstNonEmpty(n.Name, "node")
+		name := uniqueTag(firstNonEmpty(n.Name, "node"), used)
 		proto := normalizeProto(n.Protocol)
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
@@ -531,6 +556,34 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 				Flow:       flow,
 				TLS:        tlsCfg,
 				Transport:  trCfg,
+			})
+			tags = append(tags, name)
+
+		case "vmess":
+			if strings.TrimSpace(n.UUID) == "" {
+				continue
+			}
+			var trCfg map[string]interface{}
+			if transport == "ws" || transport == "httpupgrade" {
+				trCfg = map[string]interface{}{"type": transport, "path": path}
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
+					trCfg["headers"] = map[string]interface{}{"Host": h}
+				}
+			}
+			outbounds = append(outbounds, singBoxOutbound{
+				Type:       "vmess",
+				Tag:        name,
+				Server:     host,
+				ServerPort: port,
+				UUID:       n.UUID,
+				Security:   "auto",
+				AlterID:    0,
+				TLS: map[string]interface{}{
+					"enabled":     true,
+					"insecure":    skipVerify,
+					"server_name": sni,
+				},
+				Transport: trCfg,
 			})
 			tags = append(tags, name)
 
