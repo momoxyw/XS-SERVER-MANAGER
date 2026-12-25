@@ -35,8 +35,12 @@ func renderXray(s *config.State) error {
 		if !n.Enabled || n.Core != "xray" {
 			continue
 		}
-		listen := firstNonEmpty(n.Listen, "127.0.0.1")
 		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		if proto == "hysteria2" {
+			continue
+		}
+
+		listen := firstNonEmpty(n.Listen, "127.0.0.1")
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		sec := strings.ToLower(firstNonEmpty(n.Security, n.TLSType))
 
@@ -107,9 +111,10 @@ func renderXray(s *config.State) error {
 					"xhttpSettings": map[string]any{"path": n.Path, "mode": mode},
 				}
 			case "grpc":
+				svc := strings.TrimPrefix(firstNonEmpty(n.Path, "grpc"), "/")
 				inb["streamSettings"] = map[string]any{
 					"network":      "grpc",
-					"grpcSettings": map[string]any{"serviceName": n.Path},
+					"grpcSettings": map[string]any{"serviceName": svc},
 				}
 			case "ws":
 				inb["streamSettings"] = map[string]any{
@@ -136,26 +141,35 @@ func renderSingBox(s *config.State) error {
 			continue
 		}
 		listen := firstNonEmpty(n.Listen, "::")
+		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
 		inb := map[string]any{
-			"type":        n.Protocol,
+			"type":        proto,
 			"tag":         n.ID,
 			"listen":      listen,
 			"listen_port": n.Port,
 		}
-		switch n.Protocol {
+		switch proto {
 		case "hysteria2":
 			inb["users"] = []map[string]any{{"password": n.Password}}
-			inb["tls"] = tlsBlock(n)
+			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+				inb["tls"] = tlsCfg
+			}
 		case "tuic":
 			inb["users"] = []map[string]any{{"uuid": n.UUID, "password": n.Password}}
 			inb["congestion_control"] = "bbr"
-			inb["tls"] = tlsBlock(n)
+			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+				inb["tls"] = tlsCfg
+			}
 		case "anytls":
 			inb["users"] = []map[string]any{{"password": n.Password}}
-			inb["tls"] = tlsBlock(n)
+			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+				inb["tls"] = tlsCfg
+			}
 		case "trojan":
 			inb["users"] = []map[string]any{{"password": n.Password}}
-			inb["tls"] = tlsBlock(n)
+			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+				inb["tls"] = tlsCfg
+			}
 		case "shadowsocks":
 			inb["method"] = n.Method
 			inb["password"] = n.Password
@@ -169,6 +183,49 @@ func renderSingBox(s *config.State) error {
 		"outbounds": []map[string]any{{"type": "direct", "tag": "direct"}},
 	}
 	return writeJSON(filepath.Join(config.RuntimeDir, "singbox.json"), cfg)
+}
+
+func tlsBlockWithState(s *config.State, n config.Node) map[string]any {
+	var globalEmail, globalToken, globalDomain string
+	if s != nil {
+		globalEmail = s.Settings.ACMEEmail
+		globalToken = s.Settings.CFAPIToken
+		globalDomain = s.Settings.Domain
+	}
+	domain := firstNonEmpty(n.ACMEDomain, n.SNI, n.Domain, globalDomain)
+	email := firstNonEmpty(n.ACMEEmail, globalEmail)
+	token := firstNonEmpty(n.CFAPIToken, globalToken)
+
+	if n.ACMEEnabled && domain != "" && token != "" {
+		acme := map[string]any{
+			"domain": []string{domain},
+			"dns01_challenge": map[string]any{
+				"provider":  "cloudflare",
+				"api_token": token,
+			},
+		}
+		if email != "" {
+			acme["email"] = email
+		}
+		return map[string]any{
+			"enabled":     true,
+			"server_name": domain,
+			"acme":        acme,
+		}
+	}
+
+	certFile := strings.TrimSpace(n.CertFile)
+	keyFile := strings.TrimSpace(n.KeyFile)
+	if certFile == "" || keyFile == "" {
+		return nil
+	}
+	if _, err := os.Stat(certFile); err != nil {
+		return nil
+	}
+	if _, err := os.Stat(keyFile); err != nil {
+		return nil
+	}
+	return tlsBlock(n)
 }
 
 func tlsBlock(n config.Node) map[string]any {
