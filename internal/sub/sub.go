@@ -1,6 +1,7 @@
 package sub
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -79,14 +80,20 @@ func normalizePath(p string) string {
 	return p
 }
 
+func normalizeProto(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	if p == "shdowsocks" || p == "ss" {
+		return "shadowsocks"
+	}
+	return p
+}
+
+// 默认不跳过证书验证（insecure=false / skip-cert-verify: false），仅当显式配置 skip_cert_verify=true 时才跳过
 func shouldSkipVerify(n config.Node) bool {
 	if n.SkipCertVerify != nil {
 		return *n.SkipCertVerify
 	}
-	if n.ACMEEnabled && firstNonEmpty(n.ACMEDomain, n.SNI, n.Domain) != "" {
-		return false
-	}
-	return true
+	return false
 }
 
 func nodeSecurity(n config.Node) string {
@@ -136,7 +143,7 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 	return host, sni, port
 }
 
-// BuildShareLinks builds VLESS / VMess / Trojan / Hysteria2 share URIs.
+// BuildShareLinks builds VLESS / VMess / Trojan / Hysteria2 / Shadowsocks share URIs.
 func BuildShareLinks(st *config.State) []string {
 	if st == nil {
 		return nil
@@ -149,7 +156,7 @@ func BuildShareLinks(st *config.State) []string {
 			continue
 		}
 		name := firstNonEmpty(n.Name, "node")
-		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		proto := normalizeProto(n.Protocol)
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
 		host, sni, port := nodeHostSNIPort(st, n)
@@ -166,10 +173,8 @@ func BuildShareLinks(st *config.State) []string {
 
 			if sec == "reality" {
 				q.Set("security", "reality")
-				flow := firstNonEmpty(n.Flow, "xtls-rprx-vision")
-				fp := firstNonEmpty(n.Fingerprint, "chrome")
-				q.Set("flow", flow)
-				q.Set("fp", fp)
+				q.Set("flow", firstNonEmpty(n.Flow, "xtls-rprx-vision"))
+				q.Set("fp", firstNonEmpty(n.Fingerprint, "chrome"))
 				if sni != "" {
 					q.Set("sni", sni)
 				}
@@ -193,11 +198,9 @@ func BuildShareLinks(st *config.State) []string {
 
 			switch transport {
 			case "xhttp":
-				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
-				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
-				q.Set("host", xhttpHost)
+				q.Set("host", firstNonEmpty(n.Domain, globalDomain, host))
 				q.Set("path", path)
-				q.Set("mode", xhttpMode)
+				q.Set("mode", firstNonEmpty(n.XHTTPMode, "auto"))
 			case "grpc":
 				svc := strings.TrimPrefix(firstNonEmpty(n.Path, "grpc"), "/")
 				q.Set("serviceName", svc)
@@ -239,6 +242,9 @@ func BuildShareLinks(st *config.State) []string {
 				n.UUID, host, port, q.Encode(), url.PathEscape(name)))
 
 		case "trojan":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
 			q := url.Values{}
 			q.Set("security", "tls")
 			if sni != "" {
@@ -246,6 +252,13 @@ func BuildShareLinks(st *config.State) []string {
 			}
 			if skipVerify {
 				q.Set("allowInsecure", "1")
+			}
+			if transport != "" && transport != "tcp" {
+				q.Set("type", transport)
+				q.Set("path", path)
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
+					q.Set("host", h)
+				}
 			}
 			links = append(links, fmt.Sprintf("trojan://%s@%s:%d?%s#%s",
 				n.Password, host, port, q.Encode(), url.PathEscape(name)))
@@ -260,12 +273,32 @@ func BuildShareLinks(st *config.State) []string {
 			}
 			links = append(links, fmt.Sprintf("hysteria2://%s@%s:%d?insecure=%s&sni=%s#%s",
 				n.Password, host, port, insecureVal, url.QueryEscape(sni), url.PathEscape(name)))
+
+		case "shadowsocks":
+			method := firstNonEmpty(n.Method, "aes-256-gcm")
+			userInfo := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + n.Password))
+			q := url.Values{}
+			if transport == "ws" {
+				pluginParts := []string{"v2ray-plugin", "mode=websocket", "tls"}
+				if path != "/" {
+					pluginParts = append(pluginParts, "path="+path)
+				}
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
+					pluginParts = append(pluginParts, "host="+h)
+				}
+				q.Set("plugin", strings.Join(pluginParts, ";"))
+			}
+			raw := fmt.Sprintf("ss://%s@%s:%d", userInfo, host, port)
+			if enc := q.Encode(); enc != "" {
+				raw += "?" + enc
+			}
+			links = append(links, raw+"#"+url.PathEscape(name))
 		}
 	}
 	return links
 }
 
-// BuildClashMetaYAML builds a Clash Meta proxy snippet with proper indentation, reality and xhttp-opts.
+// BuildClashMetaYAML builds a Clash Meta proxy snippet with proper indentation, reality and transport opts.
 func BuildClashMetaYAML(st *config.State) string {
 	if st == nil {
 		return ""
@@ -279,7 +312,7 @@ func BuildClashMetaYAML(st *config.State) string {
 			continue
 		}
 		name := firstNonEmpty(n.Name, "node")
-		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		proto := normalizeProto(n.Protocol)
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
 		host, sni, port := nodeHostSNIPort(st, n)
@@ -324,10 +357,21 @@ func BuildClashMetaYAML(st *config.State) string {
 			names = append(names, fmt.Sprintf("%q", name))
 
 		case "trojan":
-			proxies = append(proxies, fmt.Sprintf(
-				`- {name: %q, type: trojan, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
-				name, host, port, n.Password, skipVerify, sni,
-			))
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			if transport == "ws" {
+				wsHost := firstNonEmpty(n.Domain, globalDomain, host)
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: trojan, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q, network: "ws", ws-opts: {path: %q, headers: {Host: %q}}}`,
+					name, host, port, n.Password, skipVerify, sni, path, wsHost,
+				))
+			} else {
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: trojan, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
+					name, host, port, n.Password, skipVerify, sni,
+				))
+			}
 			names = append(names, fmt.Sprintf("%q", name))
 
 		case "hysteria2":
@@ -338,6 +382,22 @@ func BuildClashMetaYAML(st *config.State) string {
 				`- {name: %q, type: hysteria2, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
 				name, host, port, n.Password, skipVerify, sni,
 			))
+			names = append(names, fmt.Sprintf("%q", name))
+
+		case "shadowsocks":
+			method := firstNonEmpty(n.Method, "aes-256-gcm")
+			if transport == "ws" {
+				wsHost := firstNonEmpty(n.Domain, globalDomain, host)
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: ss, server: %q, port: %d, cipher: %q, password: %q, udp: true, plugin: "v2ray-plugin", plugin-opts: {mode: "websocket", tls: true, skip-cert-verify: %t, host: %q, path: %q}}`,
+					name, host, port, method, n.Password, skipVerify, wsHost, path,
+				))
+			} else {
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: ss, server: %q, port: %d, cipher: %q, password: %q, udp: true}`,
+					name, host, port, method, n.Password,
+				))
+			}
 			names = append(names, fmt.Sprintf("%q", name))
 		}
 	}
@@ -358,7 +418,7 @@ func BuildClashMetaYAML(st *config.State) string {
 	return b.String()
 }
 
-// BuildSingBoxOutboundJSON builds sing-box outbounds preserving reality, pq, and xhttp transport.
+// BuildSingBoxOutboundJSON builds sing-box outbounds preserving reality, pq, and transport settings.
 func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 	if st == nil {
 		return "{}", nil
@@ -372,7 +432,7 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 			continue
 		}
 		name := firstNonEmpty(n.Name, "node")
-		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		proto := normalizeProto(n.Protocol)
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
 		host, sni, port := nodeHostSNIPort(st, n)
@@ -444,6 +504,16 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 			tags = append(tags, name)
 
 		case "trojan":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			var trCfg map[string]interface{}
+			if transport == "ws" {
+				trCfg = map[string]interface{}{"type": "ws", "path": path}
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
+					trCfg["headers"] = map[string]interface{}{"Host": h}
+				}
+			}
 			outbounds = append(outbounds, singBoxOutbound{
 				Type:       "trojan",
 				Tag:        name,
@@ -455,6 +525,7 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 					"insecure":    skipVerify,
 					"server_name": sni,
 				},
+				Transport: trCfg,
 			})
 			tags = append(tags, name)
 
@@ -473,6 +544,17 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 					"insecure":    skipVerify,
 					"server_name": sni,
 				},
+			})
+			tags = append(tags, name)
+
+		case "shadowsocks":
+			outbounds = append(outbounds, singBoxOutbound{
+				Type:       "shadowsocks",
+				Tag:        name,
+				Server:     host,
+				ServerPort: port,
+				Method:     firstNonEmpty(n.Method, "aes-256-gcm"),
+				Password:   n.Password,
 			})
 			tags = append(tags, name)
 		}
