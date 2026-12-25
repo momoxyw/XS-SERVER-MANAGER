@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
@@ -36,6 +37,10 @@ var Specs = map[string]CoreSpec{
 	},
 }
 
+var httpClient = &http.Client{
+	Timeout: 60 * time.Second,
+}
+
 type ghRelease struct {
 	TagName string `json:"tag_name"`
 	Assets  []struct {
@@ -45,17 +50,30 @@ type ghRelease struct {
 }
 
 func InstallOrUpdate(coreName, ghProxy string) error {
-	spec, ok := Specs[coreName]
+	key := strings.ToLower(strings.TrimSpace(coreName))
+	spec, ok := Specs[key]
 	if !ok {
 		return fmt.Errorf("未知核心: %s", coreName)
 	}
 
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", spec.Repo)
-	resp, err := http.Get(apiURL)
+	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "proxy-mgr")
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("查询 Release 失败 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 
 	var rel ghRelease
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
@@ -66,8 +84,9 @@ func InstallOrUpdate(coreName, ghProxy string) error {
 	if err != nil {
 		return err
 	}
-	if ghProxy != "" {
-		assetURL = strings.TrimRight(ghProxy, "/") + "/" + assetURL
+	proxy := strings.TrimSpace(ghProxy)
+	if proxy != "" {
+		assetURL = strings.TrimRight(proxy, "/") + "/" + assetURL
 	}
 
 	tmpDir, err := os.MkdirTemp("", "pmgr-"+spec.Name+"-*")
@@ -81,7 +100,8 @@ func InstallOrUpdate(coreName, ghProxy string) error {
 		return err
 	}
 
-	if err := extractBinary(spec.BinaryName, archive, filepath.Join(config.BinDir, spec.BinaryName)); err != nil {
+	dstBin := filepath.Join(config.BinDir, spec.BinaryName)
+	if err := extractBinary(spec.BinaryName, archive, dstBin); err != nil {
 		return err
 	}
 
@@ -106,7 +126,15 @@ func matchAsset(name string, rel ghRelease) (string, error) {
 	case "sing-box":
 		want = fmt.Sprintf("linux-%s.tar.gz", arch)
 	}
+
 	for _, a := range rel.Assets {
+		lower := strings.ToLower(a.Name)
+		if strings.HasSuffix(lower, ".dgst") || strings.HasSuffix(lower, ".sha256") || strings.HasSuffix(lower, ".sha512") {
+			continue
+		}
+		if name == "sing-box" && (strings.Contains(lower, "android") || strings.Contains(lower, "darwin") || strings.Contains(lower, "windows")) {
+			continue
+		}
 		if strings.Contains(a.Name, want) {
 			return a.BrowserDownloadURL, nil
 		}
@@ -114,22 +142,36 @@ func matchAsset(name string, rel ghRelease) (string, error) {
 	return "", fmt.Errorf("未找到匹配 %s (%s) 的发布包", name, arch)
 }
 
-func downloadFile(url, dst string) error {
-	resp, err := http.Get(url)
+func downloadFile(rawURL, dst string) error {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "proxy-mgr")
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载失败 HTTP %d: %s", resp.StatusCode, url)
+		return fmt.Errorf("下载失败 HTTP %d: %s", resp.StatusCode, rawURL)
 	}
-	out, err := os.Create(dst)
+	tmp := dst + ".part"
+	out, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, resp.Body)
-	return err
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
 }
 
 func extractBinary(binName, archive, dst string) error {
@@ -147,7 +189,6 @@ func extractBinary(binName, archive, dst string) error {
 		return fmt.Errorf("解压失败: %v (%s)", err, string(out))
 	}
 
-	// 在解压目录中查找二进制文件
 	var found string
 	_ = filepath.WalkDir(tmpExtract, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && d.Name() == binName {
@@ -158,10 +199,38 @@ func extractBinary(binName, archive, dst string) error {
 	if found == "" {
 		return fmt.Errorf("压缩包中未找到 %s", binName)
 	}
-	if err := os.Rename(found, dst); err != nil {
+
+	// 备份旧二进制，方便回滚
+	if _, err := os.Stat(dst); err == nil {
+		_ = os.MkdirAll(config.BackupDir, 0o755)
+		bakPath := filepath.Join(config.BackupDir, fmt.Sprintf("%s-%d.bak", binName, time.Now().Unix()))
+		_ = copyFile(dst, bakPath, 0o755)
+	}
+
+	tmpDst := dst + ".new"
+	if err := copyFile(found, tmpDst, 0o755); err != nil {
+		_ = os.Remove(tmpDst)
 		return err
 	}
-	return os.Chmod(dst, 0o755)
+	return os.Rename(tmpDst, dst)
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func writeSystemdUnit(spec CoreSpec) error {
@@ -175,6 +244,7 @@ func writeSystemdUnit(spec CoreSpec) error {
 	unit := fmt.Sprintf(`[Unit]
 Description=Proxy Manager - %s
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -187,14 +257,20 @@ WantedBy=multi-user.target
 `, spec.Name, execStart)
 
 	path := "/etc/systemd/system/" + spec.UnitName
-	if err := os.WriteFile(path, []byte(unit), 0o644); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(unit), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return exec.Command("systemctl", "daemon-reload").Run()
 }
 
 func Status(coreName string) string {
-	spec, ok := Specs[coreName]
+	key := strings.ToLower(strings.TrimSpace(coreName))
+	spec, ok := Specs[key]
 	if !ok {
 		return "unknown"
 	}
@@ -206,7 +282,8 @@ func Status(coreName string) string {
 }
 
 func Uninstall(coreName string) error {
-	spec, ok := Specs[coreName]
+	key := strings.ToLower(strings.TrimSpace(coreName))
+	spec, ok := Specs[key]
 	if !ok {
 		return fmt.Errorf("未知核心: %s", coreName)
 	}
