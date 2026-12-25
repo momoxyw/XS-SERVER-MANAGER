@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -27,15 +29,16 @@ type State struct {
 }
 
 type Settings struct {
-	Domain       string `json:"domain"`
-	DefaultCore  string `json:"default_core"`  // xray | sing-box
-	ReverseProxy string `json:"reverse_proxy"` // caddy | nginx
-	SubToken     string `json:"sub_token"`
-	SubPath      string `json:"sub_path"`
-	GHProxy      string `json:"gh_proxy"` // 可选 GitHub 加速前缀
-	AutoBackup   bool   `json:"auto_backup"`
-	ACMEEmail    string `json:"acme_email,omitempty"`
-	CFAPIToken   string `json:"cf_api_token,omitempty"`
+	Domain         string            `json:"domain"`
+	DefaultCore    string            `json:"default_core"`  // xray | sing-box
+	ReverseProxy   string            `json:"reverse_proxy"` // caddy | nginx
+	SubToken       string            `json:"sub_token"`
+	SubPath        string            `json:"sub_path"`
+	GHProxy        string            `json:"gh_proxy"` // 可选 GitHub 加速前缀
+	AutoBackup     bool              `json:"auto_backup"`
+	ACMEEmail      string            `json:"acme_email,omitempty"`
+	CFAPIToken     string            `json:"cf_api_token,omitempty"`
+	CFDomainTokens map[string]string `json:"cf_domain_tokens,omitempty"` // 域名 -> Cloudflare API Token
 }
 
 type Node struct {
@@ -81,19 +84,57 @@ type Node struct {
 	CFAPIToken  string `json:"cf_api_token,omitempty"`
 }
 
+func genSS2022Key() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
 func DefaultState() *State {
 	return &State{
 		Settings: Settings{
-			DefaultCore:  "xray",
-			ReverseProxy: "caddy",
-			SubPath:      "/sub",
-			AutoBackup:   true,
+			DefaultCore:    "xray",
+			ReverseProxy:   "caddy",
+			SubPath:        "/sub",
+			AutoBackup:     true,
+			CFDomainTokens: map[string]string{},
 		},
 		Nodes: []Node{},
 	}
 }
 
-// Normalize 清洗历史/录入时的字段拼写、空加密方式与路径格式，避免核心渲染失败。
+// LookupCFToken 按域名查找已记忆的 Cloudflare API Token，找不到则回退全局 CFAPIToken。
+func (s *State) LookupCFToken(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	if d != "" && s.Settings.CFDomainTokens != nil {
+		if tok := strings.TrimSpace(s.Settings.CFDomainTokens[d]); tok != "" {
+			return tok
+		}
+	}
+	return strings.TrimSpace(s.Settings.CFAPIToken)
+}
+
+// RememberCFToken 记录域名对应的 Cloudflare API Token；若全局为空也顺便兜底。
+func (s *State) RememberCFToken(domain, token string) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return
+	}
+	if s.Settings.CFDomainTokens == nil {
+		s.Settings.CFDomainTokens = map[string]string{}
+	}
+	d := strings.ToLower(strings.TrimSpace(domain))
+	if d != "" {
+		s.Settings.CFDomainTokens[d] = tok
+	}
+	if strings.TrimSpace(s.Settings.CFAPIToken) == "" {
+		s.Settings.CFAPIToken = tok
+	}
+}
+
+// Normalize 清洗历史/录入时的字段拼写、空加密方式、路径格式与域名级 CF Token。
 func (s *State) Normalize() {
 	if strings.TrimSpace(s.Settings.DefaultCore) == "" {
 		s.Settings.DefaultCore = "xray"
@@ -106,6 +147,9 @@ func (s *State) Normalize() {
 	} else if !strings.HasPrefix(s.Settings.SubPath, "/") {
 		s.Settings.SubPath = "/" + s.Settings.SubPath
 	}
+	if s.Settings.CFDomainTokens == nil {
+		s.Settings.CFDomainTokens = map[string]string{}
+	}
 
 	if s.Nodes == nil {
 		s.Nodes = []Node{}
@@ -114,7 +158,8 @@ func (s *State) Normalize() {
 	for i := range s.Nodes {
 		n := &s.Nodes[i]
 		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
-		if proto == "shdowsocks" || proto == "ss" {
+		switch proto {
+		case "shdowsocks", "shadowscoks", "ss":
 			proto = "shadowsocks"
 		}
 		n.Protocol = proto
@@ -128,10 +173,25 @@ func (s *State) Normalize() {
 		}
 		n.Path = path
 
+		targetDomain := strings.ToLower(strings.TrimSpace(n.ACMEDomain))
+		if targetDomain == "" {
+			targetDomain = strings.ToLower(strings.TrimSpace(n.Domain))
+		}
+		if strings.TrimSpace(n.CFAPIToken) != "" {
+			s.RememberCFToken(targetDomain, n.CFAPIToken)
+		} else if n.ACMEEnabled || proto == "hysteria2" {
+			if tok := s.LookupCFToken(targetDomain); tok != "" {
+				n.CFAPIToken = tok
+			}
+		}
+
 		if n.Protocol == "shadowsocks" {
 			n.Method = strings.TrimSpace(n.Method)
 			if n.Method == "" {
 				n.Method = DefaultSSMethod
+			}
+			if strings.TrimSpace(n.Password) == "" && strings.HasPrefix(n.Method, "2022-") {
+				n.Password = genSS2022Key()
 			}
 			if strings.TrimSpace(n.Core) == "" {
 				n.Core = "sing-box"
