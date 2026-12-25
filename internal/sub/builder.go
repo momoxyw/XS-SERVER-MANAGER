@@ -48,7 +48,7 @@ func normalizePath(p string) string {
 
 func shouldSkipVerify(n config.Node) bool {
 	if n.SkipCertVerify == nil {
-		return true
+		return false
 	}
 	return *n.SkipCertVerify
 }
