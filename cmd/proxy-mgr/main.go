@@ -471,7 +471,7 @@ func menuCert(r *bufio.Reader, st *config.State) {
 	if domain == "" {
 		domain = st.Settings.Domain
 	}
-	fmt.Println("a) ACME 申请  b) 触发续期  c) 查看证书有效期")
+	fmt.Println("a) ACME 申请  b) 触发续期  c) 查看证书有效期  d) 导入 Cloudflare Origin CA")
 	switch readLine(r, "选择: ") {
 	case "a":
 		email := readLine(r, "邮箱: ")
@@ -484,14 +484,90 @@ func menuCert(r *bufio.Reader, st *config.State) {
 	case "b":
 		mustPrintErr(cert.RenewAll())
 	case "c":
-		info, err := cert.Inspect(domain, config.CertDir+"/"+domain+"/fullchain.pem", config.CertDir+"/"+domain+"/privkey.pem")
+		certPath := config.CertDir + "/origin.pem"
+		keyPath := config.CertDir + "/origin.key"
+		if _, err := os.Stat(certPath); err != nil {
+			certPath = config.CertDir + "/" + domain + "/fullchain.pem"
+			keyPath = config.CertDir + "/" + domain + "/privkey.pem"
+		}
+		info, err := cert.Inspect(domain, certPath, keyPath)
 		if err != nil {
 			fmt.Println("失败:", err)
 			return
 		}
 		fmt.Printf("到期=%s 剩余=%d天\n", info.NotAfter.Format(time.RFC3339), info.DaysLeft)
+	case "d":
+		if err := importOriginCert(r, st); err != nil {
+			fmt.Println("导入失败:", err)
+			return
+		}
+		fmt.Println("已导入 Origin CA 证书并尝试同步反代配置。")
 	}
 }
+
+func importOriginCert(r *bufio.Reader, st *config.State) error {
+	certPEM, err := readPEMInput(r, "证书路径 (留空则直接粘贴 PEM，以空行结束): ", "-----END CERTIFICATE-----")
+	if err != nil {
+		return err
+	}
+	keyPEM, err := readPEMInput(r, "私钥路径 (留空则直接粘贴 PEM，以空行或 END PRIVATE KEY 结束): ", "PRIVATE KEY-----")
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(config.CertDir, 0o755); err != nil {
+		return err
+	}
+	dstCert := config.CertDir + "/origin.pem"
+	dstKey := config.CertDir + "/origin.key"
+	if err := os.WriteFile(dstCert, certPEM, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dstKey, keyPEM, 0o600); err != nil {
+		return err
+	}
+
+	// 若 Caddy 目录存在，也同步一份方便 proxy.go 的候选路径命中
+	if _, err := os.Stat("/etc/caddy"); err == nil {
+		_ = os.MkdirAll("/etc/caddy/certs", 0o755)
+		_ = os.WriteFile("/etc/caddy/certs/origin.pem", certPEM, 0o644)
+		_ = os.WriteFile("/etc/caddy/certs/origin.key", keyPEM, 0o600)
+	}
+
+	if st != nil && strings.EqualFold(strings.TrimSpace(st.Settings.ReverseProxy), "caddy") {
+		return proxy.Switch(st, "caddy")
+	}
+	return nil
+}
+
+func readPEMInput(r *bufio.Reader, prompt, endMarker string) ([]byte, error) {
+	src := readLine(r, prompt)
+	if src != "" {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	var b strings.Builder
+	for {
+		line, err := r.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+		}
+		if strings.Contains(trimmed, endMarker) || err != nil {
+			break
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return nil, fmt.Errorf("未读取到有效 PEM 内容")
+	}
+	return []byte(out + "\n"), nil
+}
+
 
 func menuSubscription(st *config.State) {
 	fmt.Println("--- 分享链接 ---")
