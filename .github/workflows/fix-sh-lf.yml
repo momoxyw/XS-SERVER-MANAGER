@@ -5,9 +5,7 @@ on:
     branches:
       - main
     paths:
-      - "scripts/*.sh"
       - "scripts/**/*.sh"
-
 
 permissions:
   contents: write
@@ -15,49 +13,81 @@ permissions:
 jobs:
   normalize-sh-lf:
     runs-on: ubuntu-latest
-    # 避免自动提交触发新一轮同工作流死循环
     if: "!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, 'chore(scripts): normalize LF')"
     steps:
-      - name: Checkout main
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Strip CR from shell scripts under scripts/
-        id: strip
+      - name: Normalize CRLF in scripts via GitHub Contents API
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: main
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         shell: bash
         run: |
           python3 - <<'PY'
-          from pathlib import Path
+          import base64
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
 
-          root = Path("scripts")
-          changed = []
-          if root.exists():
-              for p in sorted(root.rglob("*.sh")):
-                  data = p.read_bytes()
-                  if b"\r" in data:
-                      p.write_bytes(data.replace(b"\r\n", b"\n").replace(b"\r", b""))
-                      changed.append(str(p))
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          branch = os.environ["BRANCH"]
+          before = os.environ["BEFORE_SHA"]
+          after = os.environ["AFTER_SHA"]
 
-          Path("changed_files.txt").write_text("\n".join(changed), encoding="utf-8")
-          print(f"Changed files: {changed}")
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def api_json(method, path, payload=None):
+              url = f"https://api.github.com/repos/{repo}{path}"
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(url, data=data, method=method, headers=headers)
+              if payload is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          candidate_files = set()
+          if before and set(before) != {"0"}:
+              try:
+                  comp = api_json("GET", f"/compare/{before}...{after}")
+                  for f in comp.get("files", []):
+                      fn = f.get("filename", "")
+                      if fn.startswith("scripts/") and fn.endswith(".sh") and f.get("status") != "removed":
+                          candidate_files.add(fn)
+              except Exception as e:
+                  print(f"Compare fallback: {e}")
+
+          if not candidate_files:
+              tree = api_json("GET", f"/git/trees/{urllib.parse.quote(branch)}?recursive=1")
+              for item in tree.get("tree", []):
+                  p = item.get("path", "")
+                  if item.get("type") == "blob" and p.startswith("scripts/") and p.endswith(".sh"):
+                      candidate_files.add(p)
+
+          updated = []
+          for path in sorted(candidate_files):
+              enc = urllib.parse.quote(path, safe="/")
+              info = api_json("GET", f"/contents/{enc}?ref={urllib.parse.quote(branch)}")
+              if info.get("encoding") != "base64":
+                  continue
+              raw = base64.b64decode(info["content"].replace("\n", ""))
+              if b"\r" not in raw:
+                  continue
+              cleaned = raw.replace(b"\r\n", b"\n").replace(b"\r", b"")
+              payload = {
+                  "message": f"chore(scripts): normalize LF in {path}",
+                  "content": base64.b64encode(cleaned).decode("ascii"),
+                  "sha": info["sha"],
+                  "branch": branch,
+              }
+              api_json("PUT", f"/contents/{enc}", payload)
+              updated.append(path)
+
+          print("Updated files:", updated)
           PY
-          if [ -s changed_files.txt ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Commit and push LF changes
-        if: steps.strip.outputs.changed == 'true'
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add scripts/
-          git commit -m "chore(scripts): normalize LF"
-          git pull --rebase origin main
-          git push origin HEAD:main
-          
-  
