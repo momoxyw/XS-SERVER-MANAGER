@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -16,6 +17,8 @@ const (
 	RuntimeDir = BaseDir + "/runtime"
 	StatePath  = DataDir + "/state.json"
 )
+
+const DefaultSSMethod = "2022-blake3-aes-256-gcm"
 
 type State struct {
 	mu       sync.Mutex `json:"-"`
@@ -38,7 +41,7 @@ type Settings struct {
 type Node struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
-	Protocol  string `json:"protocol"`  // vless, vmess, trojan, ss, anytls, hysteria2, tuic, shadowtls, naive
+	Protocol  string `json:"protocol"`  // vless, vmess, trojan, shadowsocks, anytls, hysteria2, tuic, shadowtls, naive
 	Core      string `json:"core"`      // xray | sing-box
 	Transport string `json:"transport"` // xhttp, grpc, ws, tcp, udp
 	Mode      string `json:"mode"`      // cdn | direct
@@ -57,7 +60,7 @@ type Node struct {
 	// 监听与入口
 	Listen    string `json:"listen"`     // 127.0.0.1 (CDN) | :: 或 0.0.0.0 (直连)
 	Port      int    `json:"port"`       // 内部回源端口或直连公网端口
-	Path      string `json:"path"`       // XHTTP/WS/gRPC 路径
+	Path      string `json:"path"`       // XHTTP/WS 路径或 gRPC serviceName
 	XHTTPMode string `json:"xhttp_mode"` // auto | packet-up | stream-one 等
 	Domain    string `json:"domain"`     // 节点域名 (直连域名或 CF 域名)
 	SNI       string `json:"sni"`        // TLS SNI
@@ -67,7 +70,7 @@ type Node struct {
 	Password       string `json:"password"`
 	Method         string `json:"method"`           // SS 加密方式
 	TLSType        string `json:"tls_type"`         // none | origin_ca | acme
-	SkipCertVerify *bool  `json:"skip_cert_verify"` // nil 时默认跳过验证
+	SkipCertVerify *bool  `json:"skip_cert_verify"` // nil 时默认不跳过验证 (false)
 	CertFile       string `json:"cert_file"`
 	KeyFile        string `json:"key_file"`
 
@@ -90,6 +93,53 @@ func DefaultState() *State {
 	}
 }
 
+// Normalize 清洗历史/录入时的字段拼写、空加密方式与路径格式，避免核心渲染失败。
+func (s *State) Normalize() {
+	if strings.TrimSpace(s.Settings.DefaultCore) == "" {
+		s.Settings.DefaultCore = "xray"
+	}
+	if strings.TrimSpace(s.Settings.ReverseProxy) == "" {
+		s.Settings.ReverseProxy = "caddy"
+	}
+	if strings.TrimSpace(s.Settings.SubPath) == "" {
+		s.Settings.SubPath = "/sub"
+	} else if !strings.HasPrefix(s.Settings.SubPath, "/") {
+		s.Settings.SubPath = "/" + s.Settings.SubPath
+	}
+
+	if s.Nodes == nil {
+		s.Nodes = []Node{}
+	}
+
+	for i := range s.Nodes {
+		n := &s.Nodes[i]
+		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		if proto == "shdowsocks" || proto == "ss" {
+			proto = "shadowsocks"
+		}
+		n.Protocol = proto
+
+		transport := strings.ToLower(strings.TrimSpace(n.Transport))
+		n.Transport = transport
+
+		path := strings.TrimSpace(n.Path)
+		if path != "" && transport != "grpc" && !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		n.Path = path
+
+		if n.Protocol == "shadowsocks" {
+			n.Method = strings.TrimSpace(n.Method)
+			if n.Method == "" {
+				n.Method = DefaultSSMethod
+			}
+			if strings.TrimSpace(n.Core) == "" {
+				n.Core = "sing-box"
+			}
+		}
+	}
+}
+
 func Load() (*State, error) {
 	data, err := os.ReadFile(StatePath)
 	if os.IsNotExist(err) {
@@ -104,12 +154,15 @@ func Load() (*State, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, err
 	}
+	s.Normalize()
 	return &s, nil
 }
 
 func (s *State) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.Normalize()
 
 	if err := os.MkdirAll(filepath.Dir(StatePath), 0o755); err != nil {
 		return err
@@ -127,6 +180,9 @@ func (s *State) Save() error {
 
 // CheckPortConflict 检查端口是否已被已启用节点占用
 func (s *State) CheckPortConflict(port int, excludeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	for _, n := range s.Nodes {
 		if !n.Enabled || n.ID == excludeID {
 			continue
