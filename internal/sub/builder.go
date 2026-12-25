@@ -3,8 +3,11 @@ package sub
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
@@ -17,6 +20,7 @@ type singBoxOutbound struct {
 	UUID       string                 `json:"uuid,omitempty"`
 	Password   string                 `json:"password,omitempty"`
 	Method     string                 `json:"method,omitempty"`
+	Flow       string                 `json:"flow,omitempty"`
 	TLS        map[string]interface{} `json:"tls,omitempty"`
 	Transport  map[string]interface{} `json:"transport,omitempty"`
 	Outbounds  []string               `json:"outbounds,omitempty"`
@@ -24,6 +28,35 @@ type singBoxOutbound struct {
 
 type singBoxSubDoc struct {
 	Outbounds []singBoxOutbound `json:"outbounds"`
+}
+
+var (
+	ipOnce     sync.Once
+	cachedIPv4 string
+)
+
+func detectPublicIP() string {
+	ipOnce.Do(func() {
+		client := &http.Client{Timeout: 3 * time.Second}
+		for _, endpoint := range []string{
+			"https://api.ipify.org",
+			"https://ifconfig.me/ip",
+		} {
+			resp, err := client.Get(endpoint)
+			if err != nil {
+				continue
+			}
+			buf := make([]byte, 64)
+			n, _ := resp.Body.Read(buf)
+			_ = resp.Body.Close()
+			ip := strings.TrimSpace(string(buf[:n]))
+			if ip != "" {
+				cachedIPv4 = ip
+				return
+			}
+		}
+	})
+	return cachedIPv4
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -48,9 +81,23 @@ func normalizePath(p string) string {
 
 func shouldSkipVerify(n config.Node) bool {
 	if n.SkipCertVerify == nil {
-		return false
+		return true
 	}
 	return *n.SkipCertVerify
+}
+
+func nodeSecurity(n config.Node) string {
+	sec := strings.ToLower(strings.TrimSpace(n.Security))
+	if sec == "" {
+		sec = strings.ToLower(strings.TrimSpace(n.TLSType))
+	}
+	if sec == "" {
+		if strings.EqualFold(strings.TrimSpace(n.Mode), "direct") && strings.TrimSpace(n.RealityPublicKey) != "" {
+			return "reality"
+		}
+		return "tls"
+	}
+	return sec
 }
 
 func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port int) {
@@ -59,12 +106,31 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 		globalDomain = strings.TrimSpace(st.Settings.Domain)
 	}
 	mode := strings.ToLower(strings.TrimSpace(n.Mode))
+	sec := nodeSecurity(n)
+
+	if mode == "direct" {
+		pubIP := detectPublicIP()
+		if pubIP != "" {
+			host = pubIP
+		} else {
+			host = firstNonEmpty(n.Domain, "127.0.0.1")
+		}
+		if sec == "reality" {
+			sni = firstNonEmpty(n.RealityServerName, n.SNI, "www.microsoft.com")
+		} else {
+			sni = firstNonEmpty(n.SNI, n.Domain, globalDomain)
+		}
+		port = 443
+		if n.Port > 0 {
+			port = n.Port
+		}
+		return host, sni, port
+	}
+
+	// cdn 模式优先走域名
 	host = firstNonEmpty(n.Domain, globalDomain, "127.0.0.1")
 	sni = firstNonEmpty(n.SNI, n.Domain, globalDomain)
 	port = 443
-	if mode != "cdn" && n.Port > 0 {
-		port = n.Port
-	}
 	return host, sni, port
 }
 
@@ -85,22 +151,44 @@ func BuildShareLinks(st *config.State) []string {
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
 		host, sni, port := nodeHostSNIPort(st, n)
+		sec := nodeSecurity(n)
 		skipVerify := shouldSkipVerify(n)
 
 		switch proto {
 		case "vless":
 			q := url.Values{}
 			q.Set("encryption", "none")
-			q.Set("security", "tls")
-			if sni != "" {
-				q.Set("sni", sni)
-			}
-			if skipVerify {
-				q.Set("allowInsecure", "1")
-			}
 			if transport != "" {
 				q.Set("type", transport)
 			}
+
+			if sec == "reality" {
+				q.Set("security", "reality")
+				flow := firstNonEmpty(n.Flow, "xtls-rprx-vision")
+				fp := firstNonEmpty(n.Fingerprint, "chrome")
+				q.Set("flow", flow)
+				q.Set("fp", fp)
+				if sni != "" {
+					q.Set("sni", sni)
+				}
+				if n.RealityPublicKey != "" {
+					q.Set("pbk", strings.TrimSpace(n.RealityPublicKey))
+				}
+				if n.RealityShortID != "" {
+					q.Set("sid", strings.TrimSpace(n.RealityShortID))
+				}
+			} else if sec == "none" {
+				q.Set("security", "none")
+			} else {
+				q.Set("security", "tls")
+				if sni != "" {
+					q.Set("sni", sni)
+				}
+				if skipVerify {
+					q.Set("allowInsecure", "1")
+				}
+			}
+
 			if transport == "xhttp" {
 				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
@@ -109,10 +197,14 @@ func BuildShareLinks(st *config.State) []string {
 				q.Set("mode", xhttpMode)
 			} else if path != "/" || transport == "ws" || transport == "httpupgrade" {
 				q.Set("path", path)
-				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+				if h := firstNonEmpty(n.Domain, globalDomain); h != "" && sec != "reality" {
 					q.Set("host", h)
 				}
 			}
+			if n.PQEnabled {
+				q.Set("pq", "1")
+			}
+
 			links = append(links, fmt.Sprintf("vless://%s@%s:%d?%s#%s",
 				n.UUID, host, port, q.Encode(), url.PathEscape(name)))
 
@@ -159,7 +251,7 @@ func BuildShareLinks(st *config.State) []string {
 	return links
 }
 
-// BuildClashMetaYAML builds a Clash Meta proxy snippet with proper indentation and xhttp-opts.
+// BuildClashMetaYAML builds a Clash Meta proxy snippet with proper indentation, reality and xhttp-opts.
 func BuildClashMetaYAML(st *config.State) string {
 	if st == nil {
 		return ""
@@ -177,11 +269,19 @@ func BuildClashMetaYAML(st *config.State) string {
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
 		host, sni, port := nodeHostSNIPort(st, n)
+		sec := nodeSecurity(n)
 		skipVerify := shouldSkipVerify(n)
 
 		switch proto {
 		case "vless":
-			if transport == "xhttp" {
+			if sec == "reality" {
+				flow := firstNonEmpty(n.Flow, "xtls-rprx-vision")
+				fp := firstNonEmpty(n.Fingerprint, "chrome")
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, udp: true, flow: %q, tls: true, client-fingerprint: %q, reality-opts: {public-key: %q, short-id: %q}, servername: %q, network: %q}`,
+					name, host, port, n.UUID, flow, fp, n.RealityPublicKey, n.RealityShortID, sni, firstNonEmpty(transport, "tcp"),
+				))
+			} else if transport == "xhttp" {
 				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
 				proxies = append(proxies, fmt.Sprintf(
@@ -235,7 +335,7 @@ func BuildClashMetaYAML(st *config.State) string {
 	return b.String()
 }
 
-// BuildSingBoxOutboundJSON builds sing-box outbounds preserving xhttp transport and tls.insecure.
+// BuildSingBoxOutboundJSON builds sing-box outbounds preserving reality, pq, and xhttp transport.
 func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 	if st == nil {
 		return "{}", nil
@@ -253,17 +353,33 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		path := normalizePath(n.Path)
 		host, sni, port := nodeHostSNIPort(st, n)
+		sec := nodeSecurity(n)
 		skipVerify := shouldSkipVerify(n)
 
 		switch proto {
 		case "vless":
 			tlsCfg := map[string]interface{}{
-				"enabled":  true,
-				"insecure": skipVerify,
+				"enabled": true,
 			}
 			if sni != "" {
 				tlsCfg["server_name"] = sni
 			}
+			flow := ""
+			if sec == "reality" {
+				flow = firstNonEmpty(n.Flow, "xtls-rprx-vision")
+				tlsCfg["utls"] = map[string]interface{}{
+					"enabled":     true,
+					"fingerprint": firstNonEmpty(n.Fingerprint, "chrome"),
+				}
+				tlsCfg["reality"] = map[string]interface{}{
+					"enabled":    true,
+					"public_key": n.RealityPublicKey,
+					"short_id":   n.RealityShortID,
+				}
+			} else {
+				tlsCfg["insecure"] = skipVerify
+			}
+
 			var trCfg map[string]interface{}
 			switch transport {
 			case "xhttp":
@@ -293,6 +409,7 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 				Server:     host,
 				ServerPort: port,
 				UUID:       n.UUID,
+				Flow:       flow,
 				TLS:        tlsCfg,
 				Transport:  trCfg,
 			})
