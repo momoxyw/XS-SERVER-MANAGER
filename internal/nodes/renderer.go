@@ -1,6 +1,8 @@
 package nodes
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +13,9 @@ import (
 
 // RenderAll 根据 state.json 重新生成 Xray 与 sing-box 运行配置
 func RenderAll(s *config.State) error {
+	if s != nil {
+		s.Normalize()
+	}
 	if err := os.MkdirAll(config.RuntimeDir, 0o755); err != nil {
 		return err
 	}
@@ -29,13 +34,70 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+func normalizeProto(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	switch p {
+	case "shdowsocks", "shadowscoks", "ss":
+		return "shadowsocks"
+	default:
+		return p
+	}
+}
+
+func normalizePath(transport, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		if transport == "grpc" {
+			return "grpc"
+		}
+		return "/"
+	}
+	if transport == "grpc" {
+		return strings.TrimPrefix(p, "/")
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+func ensureSSMethodAndKey(method, password string) (string, string) {
+	m := strings.TrimSpace(method)
+	if m == "" {
+		m = config.DefaultSSMethod
+	}
+	pw := strings.TrimSpace(password)
+	if strings.HasPrefix(m, "2022-") {
+		raw, err := base64.StdEncoding.DecodeString(pw)
+		needLen := 32
+		if strings.Contains(m, "128") {
+			needLen = 16
+		}
+		if err != nil || len(raw) != needLen {
+			buf := make([]byte, needLen)
+			if _, rerr := rand.Read(buf); rerr == nil {
+				pw = base64.StdEncoding.EncodeToString(buf)
+			}
+		}
+	}
+	return m, pw
+}
+
 func renderXray(s *config.State) error {
 	inbounds := []map[string]any{}
+	if s == nil {
+		return writeJSON(filepath.Join(config.RuntimeDir, "xray.json"), map[string]any{
+			"log":       map[string]any{"loglevel": "warning"},
+			"inbounds":  inbounds,
+			"outbounds": []map[string]any{{"protocol": "freedom", "tag": "direct"}},
+		})
+	}
+
 	for _, n := range s.Nodes {
-		if !n.Enabled || n.Core != "xray" {
+		if !n.Enabled || strings.TrimSpace(n.Core) != "xray" || n.Port <= 0 {
 			continue
 		}
-		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		proto := normalizeProto(n.Protocol)
 		if proto == "hysteria2" {
 			continue
 		}
@@ -43,6 +105,7 @@ func renderXray(s *config.State) error {
 		listen := firstNonEmpty(n.Listen, "127.0.0.1")
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		sec := strings.ToLower(firstNonEmpty(n.Security, n.TLSType))
+		normPath := normalizePath(transport, n.Path)
 
 		inb := map[string]any{
 			"tag":      n.ID,
@@ -74,9 +137,10 @@ func renderXray(s *config.State) error {
 				"clients": []map[string]any{{"password": n.Password}},
 			}
 		case "shadowsocks":
+			method, pw := ensureSSMethodAndKey(n.Method, n.Password)
 			inb["settings"] = map[string]any{
-				"method":   n.Method,
-				"password": n.Password,
+				"method":   method,
+				"password": pw,
 				"network":  "tcp,udp",
 			}
 		}
@@ -108,18 +172,17 @@ func renderXray(s *config.State) error {
 				mode := firstNonEmpty(n.XHTTPMode, "auto")
 				inb["streamSettings"] = map[string]any{
 					"network":       "xhttp",
-					"xhttpSettings": map[string]any{"path": n.Path, "mode": mode},
+					"xhttpSettings": map[string]any{"path": normPath, "mode": mode},
 				}
 			case "grpc":
-				svc := strings.TrimPrefix(firstNonEmpty(n.Path, "grpc"), "/")
 				inb["streamSettings"] = map[string]any{
 					"network":      "grpc",
-					"grpcSettings": map[string]any{"serviceName": svc},
+					"grpcSettings": map[string]any{"serviceName": normPath},
 				}
 			case "ws":
 				inb["streamSettings"] = map[string]any{
 					"network":    "ws",
-					"wsSettings": map[string]any{"path": n.Path},
+					"wsSettings": map[string]any{"path": normPath},
 				}
 			}
 		}
@@ -136,12 +199,20 @@ func renderXray(s *config.State) error {
 
 func renderSingBox(s *config.State) error {
 	inbounds := []map[string]any{}
+	if s == nil {
+		return writeJSON(filepath.Join(config.RuntimeDir, "singbox.json"), map[string]any{
+			"log":       map[string]any{"level": "warn"},
+			"inbounds":  inbounds,
+			"outbounds": []map[string]any{{"type": "direct", "tag": "direct"}},
+		})
+	}
+
 	for _, n := range s.Nodes {
-		if !n.Enabled || n.Core != "sing-box" {
+		if !n.Enabled || strings.TrimSpace(n.Core) != "sing-box" || n.Port <= 0 {
 			continue
 		}
 		listen := firstNonEmpty(n.Listen, "::")
-		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		proto := normalizeProto(n.Protocol)
 		inb := map[string]any{
 			"type":        proto,
 			"tag":         n.ID,
@@ -171,8 +242,9 @@ func renderSingBox(s *config.State) error {
 				inb["tls"] = tlsCfg
 			}
 		case "shadowsocks":
-			inb["method"] = n.Method
-			inb["password"] = n.Password
+			method, pw := ensureSSMethodAndKey(n.Method, n.Password)
+			inb["method"] = method
+			inb["password"] = pw
 		}
 		inbounds = append(inbounds, inb)
 	}
@@ -194,7 +266,17 @@ func tlsBlockWithState(s *config.State, n config.Node) map[string]any {
 	}
 	domain := firstNonEmpty(n.ACMEDomain, n.SNI, n.Domain, globalDomain)
 	email := firstNonEmpty(n.ACMEEmail, globalEmail)
-	token := firstNonEmpty(n.CFAPIToken, globalToken)
+
+	token := strings.TrimSpace(n.CFAPIToken)
+	if token == "" && s != nil {
+		token = s.LookupCFToken(domain)
+	}
+	if token == "" {
+		token = strings.TrimSpace(globalToken)
+	}
+	if token != "" && s != nil && domain != "" {
+		s.RememberCFToken(domain, token)
+	}
 
 	if n.ACMEEnabled && domain != "" && token != "" {
 		acme := map[string]any{
@@ -241,5 +323,9 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o600)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
