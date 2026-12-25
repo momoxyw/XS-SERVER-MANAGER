@@ -4,9 +4,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
@@ -46,19 +48,30 @@ func normalizeProto(p string) string {
 
 func normalizePath(transport, p string) string {
 	p = strings.TrimSpace(p)
-	if p == "" {
-		if transport == "grpc" {
+	if transport == "grpc" {
+		p = strings.Trim(p, "/")
+		if p == "" {
 			return "grpc"
 		}
+		return p
+	}
+	if p == "" {
 		return "/"
 	}
-	if transport == "grpc" {
-		return strings.TrimPrefix(p, "/")
-	}
 	if !strings.HasPrefix(p, "/") {
-		return "/" + p
+		p = "/" + p
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
 	}
 	return p
+}
+
+func resolveListenAddr(n config.Node, defaultDirect string) string {
+	if strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") {
+		return "127.0.0.1"
+	}
+	return firstNonEmpty(n.Listen, defaultDirect)
 }
 
 func ensureSSMethodAndKey(method, password string) (string, string) {
@@ -102,7 +115,7 @@ func renderXray(s *config.State) error {
 			continue
 		}
 
-		listen := firstNonEmpty(n.Listen, "127.0.0.1")
+		listen := resolveListenAddr(n, "127.0.0.1")
 		transport := strings.ToLower(strings.TrimSpace(n.Transport))
 		sec := strings.ToLower(firstNonEmpty(n.Security, n.TLSType))
 		normPath := normalizePath(transport, n.Path)
@@ -211,8 +224,11 @@ func renderSingBox(s *config.State) error {
 		if !n.Enabled || strings.TrimSpace(n.Core) != "sing-box" || n.Port <= 0 {
 			continue
 		}
-		listen := firstNonEmpty(n.Listen, "::")
+		listen := resolveListenAddr(n, "::")
 		proto := normalizeProto(n.Protocol)
+		transport := strings.ToLower(strings.TrimSpace(n.Transport))
+		normPath := normalizePath(transport, n.Path)
+
 		inb := map[string]any{
 			"type":        proto,
 			"tag":         n.ID,
@@ -246,6 +262,23 @@ func renderSingBox(s *config.State) error {
 			inb["method"] = method
 			inb["password"] = pw
 		}
+
+		// CDN 模式下补齐 sing-box 传输层路径（仅对支持反代透传的协议生效）
+		if strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") && (proto == "vless" || proto == "vmess" || proto == "trojan") {
+			switch transport {
+			case "ws":
+				inb["transport"] = map[string]any{
+					"type": "ws",
+					"path": normPath,
+				}
+			case "grpc":
+				inb["transport"] = map[string]any{
+					"type":         "grpc",
+					"service_name": normPath,
+				}
+			}
+		}
+
 		inbounds = append(inbounds, inb)
 	}
 
@@ -323,9 +356,13 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
+	tmp := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
