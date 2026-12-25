@@ -144,16 +144,36 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
+func parseX25519Output(txt string) (priv, pub string) {
+	rePriv := regexp.MustCompile(`(?im)^(?:private\s*key):\s*([A-Za-z0-9_-]+)`)
+	rePub := regexp.MustCompile(`(?im)^(?:password\s*\(public\s*key\)|public\s*key):\s*([A-Za-z0-9_-]+)`)
+	mPriv := rePriv.FindStringSubmatch(txt)
+	mPub := rePub.FindStringSubmatch(txt)
+	if len(mPriv) == 2 {
+		priv = mPriv[1]
+	}
+	if len(mPub) == 2 {
+		pub = mPub[1]
+	}
+	return priv, pub
+}
+
 func generateX25519Keypair() (priv, pub string) {
-	// 优先调用本机 xray x25519，确保与内核格式 100% 一致
-	if out, err := exec.Command(config.BinDir+"/xray", "x25519").Output(); err == nil {
-		txt := string(out)
-		rePriv := regexp.MustCompile(`(?i)private\s*key:\s*([A-Za-z0-9_-]+)`)
-		rePub := regexp.MustCompile(`(?i)public\s*key:\s*([A-Za-z0-9_-]+)`)
-		mPriv := rePriv.FindStringSubmatch(txt)
-		mPub := rePub.FindStringSubmatch(txt)
-		if len(mPriv) == 2 && len(mPub) == 2 {
-			return mPriv[1], mPub[1]
+	xrayBin := config.BinDir + "/xray"
+	if out, err := exec.Command(xrayBin, "x25519").Output(); err == nil {
+		p, k := parseX25519Output(string(out))
+		if p != "" && k != "" {
+			// 用 -i 回读规范化私钥，确保与 xray 实际校验一致
+			if out2, err2 := exec.Command(xrayBin, "x25519", "-i", p).Output(); err2 == nil {
+				p2, k2 := parseX25519Output(string(out2))
+				if p2 != "" {
+					p = p2
+				}
+				if k2 != "" {
+					k = k2
+				}
+			}
+			return p, k
 		}
 	}
 	curve := ecdh.X25519()
@@ -164,6 +184,19 @@ func generateX25519Keypair() (priv, pub string) {
 	priv = base64.RawURLEncoding.EncodeToString(key.Bytes())
 	pub = base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
 	return priv, pub
+}
+
+func normalizeX25519PrivateKey(priv string) string {
+	priv = strings.TrimSpace(priv)
+	if priv == "" {
+		return ""
+	}
+	if out, err := exec.Command(config.BinDir+"/xray", "x25519", "-i", priv).Output(); err == nil {
+		if p, _ := parseX25519Output(string(out)); p != "" {
+			return p
+		}
+	}
+	return priv
 }
 
 func menuCore(r *bufio.Reader, st *config.State) {
@@ -245,6 +278,8 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 					realityPubKey = genPub
 				}
 				fmt.Printf("已自动生成 Reality 密钥对 -> PublicKey: %s\n", realityPubKey)
+			} else {
+				realityPrivKey = normalizeX25519PrivateKey(realityPrivKey)
 			}
 			realityShortID = readLine(r, "Reality ShortID (留空自动生成): ")
 			if realityShortID == "" {
