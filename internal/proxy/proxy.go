@@ -93,6 +93,62 @@ func findNginxCertPair(domain string) (certFile, keyFile string) {
 	return filepath.Join(config.CertDir, "fullchain.pem"), filepath.Join(config.CertDir, "privkey.pem")
 }
 
+func extractTLSKeyPathFromCaddy(rendered, existingTLSDirective string) string {
+	line := strings.TrimSpace(existingTLSDirective)
+	if line == "" {
+		line = extractExistingTLSDirective(caddyFilePath)
+	}
+	if line == "" {
+		m := tlsDirectiveRe.FindString(rendered)
+		line = strings.TrimSpace(m)
+	}
+	fields := strings.Fields(line)
+	if len(fields) >= 3 && fields[0] == "tls" {
+		return fields[2]
+	}
+	return ""
+}
+
+func extractTLSKeyPathFromNginx(rendered string) string {
+	for _, line := range strings.Split(rendered, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "ssl_certificate_key ") {
+			p := strings.TrimSuffix(strings.TrimPrefix(trimmed, "ssl_certificate_key "), ";")
+			return strings.TrimSpace(p)
+		}
+	}
+	return ""
+}
+
+// verifyKeyReadable 检查私钥文件存在、为常规文件、非空且当前进程可读，并提示过宽权限。
+func verifyKeyReadable(keyPath string) error {
+	keyPath = strings.TrimSpace(keyPath)
+	if keyPath == "" {
+		return nil
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		return fmt.Errorf("私钥不可访问 (%s): %w", keyPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("私钥路径是目录而不是文件: %s", keyPath)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("私钥文件为空: %s", keyPath)
+	}
+	f, err := os.Open(keyPath)
+	if err != nil {
+		return fmt.Errorf("私钥无读取权限 (%s，建议检查 chmod 600/640 与属主): %w", keyPath, err)
+	}
+	_ = f.Close()
+
+	mode := info.Mode().Perm()
+	if mode&0o004 != 0 {
+		fmt.Printf("警告: 私钥 %s 权限为 %04o（其他用户可读），建议改为 0600 或交由反代用户组 0640\n", keyPath, mode)
+	}
+	return nil
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -256,6 +312,11 @@ func applyTarget(s *config.State, target string, switchUnits bool) error {
 		_ = backupFile(caddyFilePath)
 
 		rendered := renderCaddyWithTLS(s, existingTLS)
+		if keyPath := extractTLSKeyPathFromCaddy(rendered, existingTLS); keyPath != "" {
+			if err := verifyKeyReadable(keyPath); err != nil {
+				return err
+			}
+		}
 		if err := writeFileAtomic(caddyFilePath, []byte(rendered), 0o644); err != nil {
 			return fmt.Errorf("写入 Caddyfile 失败: %w", err)
 		}
@@ -278,7 +339,13 @@ func applyTarget(s *config.State, target string, switchUnits bool) error {
 		hadOld := readErr == nil
 		_ = backupFile(nginxConfPath)
 
-		if err := writeFileAtomic(nginxConfPath, []byte(RenderNginx(s)), 0o644); err != nil {
+		rendered := RenderNginx(s)
+		if keyPath := extractTLSKeyPathFromNginx(rendered); keyPath != "" {
+			if err := verifyKeyReadable(keyPath); err != nil {
+				return err
+			}
+		}
+		if err := writeFileAtomic(nginxConfPath, []byte(rendered), 0o644); err != nil {
 			return fmt.Errorf("写入 Nginx 配置失败: %w", err)
 		}
 		if err := runCmd("nginx", "-t"); err != nil {
