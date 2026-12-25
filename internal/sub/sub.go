@@ -80,10 +80,13 @@ func normalizePath(p string) string {
 }
 
 func shouldSkipVerify(n config.Node) bool {
-	if n.SkipCertVerify == nil {
-		return true
+	if n.SkipCertVerify != nil {
+		return *n.SkipCertVerify
 	}
-	return *n.SkipCertVerify
+	if n.ACMEEnabled && firstNonEmpty(n.ACMEDomain, n.SNI, n.Domain) != "" {
+		return false
+	}
+	return true
 }
 
 func nodeSecurity(n config.Node) string {
@@ -109,11 +112,16 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 	sec := nodeSecurity(n)
 
 	if mode == "direct" {
-		host = firstNonEmpty(n.Domain, detectPublicIP(), "127.0.0.1")
+		acmeDomain := strings.TrimSpace(n.ACMEDomain)
+		if n.ACMEEnabled && acmeDomain != "" {
+			host = acmeDomain
+		} else {
+			host = firstNonEmpty(n.Domain, detectPublicIP(), "127.0.0.1")
+		}
 		if sec == "reality" {
 			sni = firstNonEmpty(n.RealityServerName, n.SNI, "www.microsoft.com")
 		} else {
-			sni = firstNonEmpty(n.SNI, n.Domain, globalDomain)
+			sni = firstNonEmpty(acmeDomain, n.SNI, n.Domain, globalDomain)
 		}
 		port = 443
 		if n.Port > 0 {
@@ -183,16 +191,25 @@ func BuildShareLinks(st *config.State) []string {
 				}
 			}
 
-			if transport == "xhttp" {
+			switch transport {
+			case "xhttp":
 				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
 				q.Set("host", xhttpHost)
 				q.Set("path", path)
 				q.Set("mode", xhttpMode)
-			} else if path != "/" || transport == "ws" || transport == "httpupgrade" {
+			case "grpc":
+				svc := strings.TrimPrefix(firstNonEmpty(n.Path, "grpc"), "/")
+				q.Set("serviceName", svc)
+				q.Set("mode", "gun")
+			case "ws", "httpupgrade":
 				q.Set("path", path)
 				if h := firstNonEmpty(n.Domain, globalDomain); h != "" && sec != "reality" {
 					q.Set("host", h)
+				}
+			default:
+				if path != "/" {
+					q.Set("path", path)
 				}
 			}
 			if n.PQEnabled {
@@ -234,6 +251,9 @@ func BuildShareLinks(st *config.State) []string {
 				n.Password, host, port, q.Encode(), url.PathEscape(name)))
 
 		case "hysteria2":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
 			insecureVal := "0"
 			if skipVerify {
 				insecureVal = "1"
@@ -282,6 +302,12 @@ func BuildClashMetaYAML(st *config.State) string {
 					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: "xhttp", xhttp-opts: {path: %q, host: %q, mode: %q}}`,
 					name, host, port, n.UUID, skipVerify, sni, path, xhttpHost, xhttpMode,
 				))
+			} else if transport == "grpc" {
+				svc := strings.TrimPrefix(firstNonEmpty(n.Path, "grpc"), "/")
+				proxies = append(proxies, fmt.Sprintf(
+					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: "grpc", grpc-opts: {grpc-service-name: %q}}`,
+					name, host, port, n.UUID, skipVerify, sni, svc,
+				))
 			} else {
 				proxies = append(proxies, fmt.Sprintf(
 					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, tls: true, skip-cert-verify: %t, servername: %q, network: %q}`,
@@ -305,6 +331,9 @@ func BuildClashMetaYAML(st *config.State) string {
 			names = append(names, fmt.Sprintf("%q", name))
 
 		case "hysteria2":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
 			proxies = append(proxies, fmt.Sprintf(
 				`- {name: %q, type: hysteria2, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
 				name, host, port, n.Password, skipVerify, sni,
@@ -399,7 +428,7 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 			case "grpc":
 				trCfg = map[string]interface{}{
 					"type":         "grpc",
-					"service_name": strings.TrimPrefix(path, "/"),
+					"service_name": strings.TrimPrefix(firstNonEmpty(n.Path, "grpc"), "/"),
 				}
 			}
 			outbounds = append(outbounds, singBoxOutbound{
@@ -417,6 +446,24 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 		case "trojan":
 			outbounds = append(outbounds, singBoxOutbound{
 				Type:       "trojan",
+				Tag:        name,
+				Server:     host,
+				ServerPort: port,
+				Password:   n.Password,
+				TLS: map[string]interface{}{
+					"enabled":     true,
+					"insecure":    skipVerify,
+					"server_name": sni,
+				},
+			})
+			tags = append(tags, name)
+
+		case "hysteria2":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			outbounds = append(outbounds, singBoxOutbound{
+				Type:       "hysteria2",
 				Tag:        name,
 				Server:     host,
 				ServerPort: port,
