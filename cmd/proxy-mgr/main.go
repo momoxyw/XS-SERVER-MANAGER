@@ -129,6 +129,16 @@ func restartEnabledCores(st *config.State) {
 	}
 }
 
+func normalizeProtoInput(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	switch p {
+	case "shdowsocks", "shadowscoks", "ss":
+		return "shadowsocks"
+	default:
+		return p
+	}
+}
+
 func newUUIDv4() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -229,8 +239,15 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 	switch readLine(r, "选择: ") {
 	case "a":
 		name := readLine(r, "节点名称: ")
-		proto := strings.ToLower(readLine(r, "协议 (vless/hysteria2/tuic/anytls/trojan/vmess/shadowsocks): "))
+		proto := normalizeProtoInput(readLine(r, "协议 (vless/hysteria2/tuic/anytls/trojan/vmess/shadowsocks): "))
 		coreName := strings.ToLower(readLine(r, "核心 (xray/sing-box): "))
+		if coreName == "" {
+			if proto == "shadowsocks" || proto == "hysteria2" || proto == "tuic" || proto == "anytls" {
+				coreName = "sing-box"
+			} else {
+				coreName = st.Settings.DefaultCore
+			}
+		}
 		if proto == "hysteria2" && coreName != "sing-box" {
 			fmt.Println("提示: hysteria2 仅支持 sing-box 内核，已自动切换为 sing-box。")
 			coreName = "sing-box"
@@ -307,7 +324,7 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 		var acmeEnabled bool
 		var acmeDomain, acmeEmail, cfToken string
 		if proto == "hysteria2" && coreName == "sing-box" {
-			acmeEnabled = strings.EqualFold(readLine(r, "启用 sing-box 内置 Cloudflare DNS-01 ACME? (Y/n): "), "n") == false
+			acmeEnabled = !strings.EqualFold(readLine(r, "启用 sing-box 内置 Cloudflare DNS-01 ACME? (Y/n): "), "n")
 			if acmeEnabled {
 				defaultDomain := st.Settings.Domain
 				acmeDomain = readLine(r, fmt.Sprintf("ACME 域名 (灰云 DNS only, 默认 %s): ", emptyDash(defaultDomain)))
@@ -318,9 +335,19 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 				if acmeEmail == "" {
 					acmeEmail = st.Settings.ACMEEmail
 				}
-				cfToken = readLine(r, "Cloudflare DNS API Token (留空复用全局设置): ")
+				cachedTok := st.LookupCFToken(acmeDomain)
+				if cachedTok == "" {
+					cachedTok = st.Settings.CFAPIToken
+				}
+				promptTok := "Cloudflare DNS API Token (留空复用全局设置): "
+				if cachedTok != "" {
+					promptTok = fmt.Sprintf("Cloudflare DNS API Token (已记忆 %s，回车复用): ", emptyDash(acmeDomain))
+				}
+				cfToken = readLine(r, promptTok)
 				if cfToken == "" {
-					cfToken = st.Settings.CFAPIToken
+					cfToken = cachedTok
+				} else {
+					st.RememberCFToken(acmeDomain, cfToken)
 				}
 				if acmeDomain == "" || cfToken == "" {
 					fmt.Println("警告: 缺少域名或 Cloudflare API Token，ACME 将不会写入运行时配置。")
@@ -493,7 +520,16 @@ func menuBackup(r *bufio.Reader, st *config.State) {
 		}
 	case "c":
 		p := readLine(r, "备份文件路径: ")
-		mustPrintErr(backup.RestoreArchive(p))
+		if err := backup.RestoreArchive(p); err != nil {
+			fmt.Println("错误:", err)
+			return
+		}
+		reloaded, err := config.Load()
+		if err != nil {
+			fmt.Println("重新加载状态失败:", err)
+			return
+		}
+		*st = *reloaded
 		mustPrintErr(nodes.RenderAll(st))
 		restartEnabledCores(st)
 	}
@@ -526,6 +562,9 @@ func menuSettings(r *bufio.Reader, st *config.State) {
 		st.Settings.CFAPIToken = ""
 	} else if cfToken != "" {
 		st.Settings.CFAPIToken = cfToken
+		if st.Settings.Domain != "" {
+			st.RememberCFToken(st.Settings.Domain, cfToken)
+		}
 	}
 	gh := readLine(r, "GitHub 加速前缀(留空清空): ")
 	st.Settings.GHProxy = gh
