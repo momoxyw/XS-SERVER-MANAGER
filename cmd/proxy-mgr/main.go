@@ -620,6 +620,7 @@ func menuDiagnostics(r *bufio.Reader, st *config.State) {
 	fmt.Println(diag.CheckXray())
 	fmt.Println(diag.CheckSingBox())
 	fmt.Println(diag.CheckProxy(st.Settings.ReverseProxy))
+	fmt.Println(diag.CheckOriginCert())
 	unit := readLine(r, "查看日志单元(默认 proxy-mgr-xray.service): ")
 	if unit == "" {
 		unit = "proxy-mgr-xray.service"
