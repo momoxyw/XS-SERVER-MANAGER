@@ -83,7 +83,7 @@ func normalizePath(p string) string {
 func normalizeProto(p string) string {
 	p = strings.ToLower(strings.TrimSpace(p))
 	switch p {
-	case "shdowsocks", "ss":
+	case "shdowsocks", "shadowscoks", "ss":
 		return "shadowsocks"
 	default:
 		return p
@@ -93,7 +93,7 @@ func normalizeProto(p string) string {
 func normalizeSSMethod(m string) string {
 	m = strings.TrimSpace(m)
 	if m == "" {
-		return "2022-blake3-aes-256-gcm"
+		return config.DefaultSSMethod
 	}
 	return m
 }
@@ -220,7 +220,7 @@ func BuildShareLinks(st *config.State) []string {
 				q.Set("mode", "gun")
 			case "ws", "httpupgrade":
 				q.Set("path", path)
-				if h := firstNonEmpty(n.Domain, globalDomain); h != "" && sec != "reality" {
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" && sec != "reality" {
 					q.Set("host", h)
 				}
 			default:
@@ -250,7 +250,7 @@ func BuildShareLinks(st *config.State) []string {
 			if transport != "" {
 				q.Set("type", transport)
 				q.Set("path", path)
-				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
 					q.Set("host", h)
 				}
 			}
@@ -272,8 +272,7 @@ func BuildShareLinks(st *config.State) []string {
 			if transport != "" && transport != "tcp" {
 				q.Set("type", transport)
 				q.Set("path", path)
-				wsHost := firstNonEmpty(n.Domain, globalDomain, host)
-				if wsHost != "" {
+				if wsHost := firstNonEmpty(n.Domain, globalDomain, host); wsHost != "" {
 					q.Set("host", wsHost)
 				}
 			}
@@ -514,7 +513,7 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 					"type": transport,
 					"path": path,
 				}
-				if h := firstNonEmpty(n.Domain, globalDomain); h != "" {
+				if h := firstNonEmpty(n.Domain, globalDomain, host); h != "" {
 					trCfg["headers"] = map[string]interface{}{"Host": h}
 				}
 			case "grpc":
