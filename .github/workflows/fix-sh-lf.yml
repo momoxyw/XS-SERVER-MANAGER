@@ -5,7 +5,9 @@ on:
     branches:
       - main
     paths:
+      - "scripts/*.sh"
       - "scripts/**/*.sh"
+
 
 permissions:
   contents: write
