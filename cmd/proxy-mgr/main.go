@@ -163,7 +163,6 @@ func generateX25519Keypair() (priv, pub string) {
 	if out, err := exec.Command(xrayBin, "x25519").Output(); err == nil {
 		p, k := parseX25519Output(string(out))
 		if p != "" && k != "" {
-			// 用 -i 回读规范化私钥，确保与 xray 实际校验一致
 			if out2, err2 := exec.Command(xrayBin, "x25519", "-i", p).Output(); err2 == nil {
 				p2, k2 := parseX25519Output(string(out2))
 				if p2 != "" {
@@ -232,6 +231,10 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 		name := readLine(r, "节点名称: ")
 		proto := strings.ToLower(readLine(r, "协议 (vless/hysteria2/tuic/anytls/trojan/vmess/shadowsocks): "))
 		coreName := strings.ToLower(readLine(r, "核心 (xray/sing-box): "))
+		if proto == "hysteria2" && coreName != "sing-box" {
+			fmt.Println("提示: hysteria2 仅支持 sing-box 内核，已自动切换为 sing-box。")
+			coreName = "sing-box"
+		}
 		mode := strings.ToLower(readLine(r, "模式 (cdn/direct): "))
 		transport := strings.ToLower(readLine(r, "传输 (xhttp/grpc/ws/tcp/udp): "))
 		port, _ := strconv.Atoi(readLine(r, "端口: "))
@@ -239,7 +242,16 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			fmt.Println("端口已被已启用节点占用。")
 			return
 		}
-		path := readLine(r, "路径(可空): ")
+		if proto == "hysteria2" && mode == "direct" && port == 443 {
+			fmt.Println("提示: 443/udp 常被反代/边缘占用，建议改用独立 UDP 端口（如 10052）。")
+		}
+
+		path := readLine(r, "路径/serviceName (留空可自动生成 gRPC): ")
+		if proto == "vless" && transport == "grpc" && strings.TrimSpace(path) == "" {
+			path = fmt.Sprintf("grpc-%s/Tun", randomHex(6))
+			fmt.Printf("已自动生成 gRPC serviceName: %s（Caddy 复用 443 时请对齐该路径）\n", path)
+		}
+
 		xhttpMode := ""
 		if transport == "xhttp" {
 			xhttpMode = readLine(r, "XHTTP 模式(默认 auto): ")
@@ -292,6 +304,30 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			}
 		}
 
+		var acmeEnabled bool
+		var acmeDomain, acmeEmail, cfToken string
+		if proto == "hysteria2" && coreName == "sing-box" {
+			acmeEnabled = strings.EqualFold(readLine(r, "启用 sing-box 内置 Cloudflare DNS-01 ACME? (Y/n): "), "n") == false
+			if acmeEnabled {
+				defaultDomain := st.Settings.Domain
+				acmeDomain = readLine(r, fmt.Sprintf("ACME 域名 (灰云 DNS only, 默认 %s): ", emptyDash(defaultDomain)))
+				if acmeDomain == "" {
+					acmeDomain = defaultDomain
+				}
+				acmeEmail = readLine(r, fmt.Sprintf("ACME 邮箱 (默认 %s): ", emptyDash(st.Settings.ACMEEmail)))
+				if acmeEmail == "" {
+					acmeEmail = st.Settings.ACMEEmail
+				}
+				cfToken = readLine(r, "Cloudflare DNS API Token (留空复用全局设置): ")
+				if cfToken == "" {
+					cfToken = st.Settings.CFAPIToken
+				}
+				if acmeDomain == "" || cfToken == "" {
+					fmt.Println("警告: 缺少域名或 Cloudflare API Token，ACME 将不会写入运行时配置。")
+				}
+			}
+		}
+
 		pqEnabled := strings.EqualFold(readLine(r, "启用抗量子标记/实验参数? (y/N): "), "y")
 
 		uuidVal := readLine(r, "UUID(留空自动生成): ")
@@ -299,13 +335,22 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			uuidVal = newUUIDv4()
 			fmt.Printf("已自动生成 UUID: %s\n", uuidVal)
 		}
-		pwd := readLine(r, "密码(可空): ")
+		pwd := readLine(r, "密码(留空可自动生成): ")
+		if pwd == "" && (proto == "hysteria2" || proto == "trojan" || proto == "anytls") {
+			pwd = randomHex(16)
+			fmt.Printf("已自动生成密码: %s\n", pwd)
+		}
 
 		listen := "127.0.0.1"
 		domain := st.Settings.Domain
 		if mode == "direct" {
 			listen = "::"
 			domain = ""
+		}
+
+		sniVal := realitySNI
+		if acmeEnabled && acmeDomain != "" {
+			sniVal = acmeDomain
 		}
 
 		node := config.Node{
@@ -321,7 +366,7 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			Path:              path,
 			XHTTPMode:         xhttpMode,
 			Domain:            domain,
-			SNI:               realitySNI,
+			SNI:               sniVal,
 			Security:          security,
 			Flow:              flow,
 			RealityDest:       realityDest,
@@ -333,6 +378,10 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			PQEnabled:         pqEnabled,
 			UUID:              uuidVal,
 			Password:          pwd,
+			ACMEEnabled:       acmeEnabled,
+			ACMEDomain:        acmeDomain,
+			ACMEEmail:         acmeEmail,
+			CFAPIToken:        cfToken,
 		}
 		st.Nodes = append(st.Nodes, node)
 		mustPrintErr(st.Save())
@@ -465,6 +514,18 @@ func menuSettings(r *bufio.Reader, st *config.State) {
 	domain := readLine(r, "主域名(留空不变): ")
 	if domain != "" {
 		st.Settings.Domain = domain
+	}
+	acmeEmail := readLine(r, "全局 ACME 邮箱(留空不变, '-' 清空): ")
+	if acmeEmail == "-" {
+		st.Settings.ACMEEmail = ""
+	} else if acmeEmail != "" {
+		st.Settings.ACMEEmail = acmeEmail
+	}
+	cfToken := readLine(r, "全局 Cloudflare DNS API Token(留空不变, '-' 清空): ")
+	if cfToken == "-" {
+		st.Settings.CFAPIToken = ""
+	} else if cfToken != "" {
+		st.Settings.CFAPIToken = cfToken
 	}
 	gh := readLine(r, "GitHub 加速前缀(留空清空): ")
 	st.Settings.GHProxy = gh
