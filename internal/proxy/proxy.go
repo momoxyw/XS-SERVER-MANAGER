@@ -46,6 +46,22 @@ func extractExistingTLSDirective(path string) string {
 	return strings.TrimSpace(m)
 }
 
+func findOriginCertPair() (certFile, keyFile string) {
+	candidates := [][2]string{
+		{"/etc/caddy/certs/origin.pem", "/etc/caddy/certs/origin.key"},
+		{filepath.Join(config.CertDir, "origin.pem"), filepath.Join(config.CertDir, "origin.key")},
+		{filepath.Join(config.CertDir, "fullchain.pem"), filepath.Join(config.CertDir, "privkey.pem")},
+	}
+	for _, pair := range candidates {
+		if _, err1 := os.Stat(pair[0]); err1 == nil {
+			if _, err2 := os.Stat(pair[1]); err2 == nil {
+				return pair[0], pair[1]
+			}
+		}
+	}
+	return "", ""
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -92,12 +108,8 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 
 	tlsLine := strings.TrimSpace(existingTLSDirective)
 	if tlsLine == "" {
-		fullchain := filepath.Join(config.CertDir, "fullchain.pem")
-		privkey := filepath.Join(config.CertDir, "privkey.pem")
-		if _, err1 := os.Stat(fullchain); err1 == nil {
-			if _, err2 := os.Stat(privkey); err2 == nil {
-				tlsLine = fmt.Sprintf("tls %s %s", fullchain, privkey)
-			}
+		if certFile, keyFile := findOriginCertPair(); certFile != "" && keyFile != "" {
+			tlsLine = fmt.Sprintf("tls %s %s", certFile, keyFile)
 		}
 	}
 	if tlsLine != "" {
@@ -126,7 +138,11 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 				svc := strings.Trim(path, "/")
 				fmt.Fprintf(&b, "\thandle /%s /%s/* {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
 					svc, svc, n.Port)
-			case "xhttp", "ws":
+			case "xhttp":
+				// 保留完整路径并以 h2c 透传给后端（不使用 handle_path 剥离前缀）
+				fmt.Fprintf(&b, "\thandle %s {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
+					caddyPathMatcher(path), n.Port)
+			case "ws":
 				// 保留完整路径透传给后端（不使用 handle_path 剥离前缀）
 				fmt.Fprintf(&b, "\thandle %s {\n\t\treverse_proxy 127.0.0.1:%d\n\t}\n",
 					caddyPathMatcher(path), n.Port)
