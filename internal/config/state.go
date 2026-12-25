@@ -25,29 +25,21 @@ type State struct {
 
 type Settings struct {
 	Domain       string `json:"domain"`
-	DefaultCore  string `json:"default_core"`
-	ReverseProxy string `json:"reverse_proxy"`
+	DefaultCore  string `json:"default_core"`  // xray | sing-box
+	ReverseProxy string `json:"reverse_proxy"` // caddy | nginx
 	SubToken     string `json:"sub_token"`
 	SubPath      string `json:"sub_path"`
-	GHProxy      string `json:"gh_proxy"`
+	GHProxy      string `json:"gh_proxy"` // 可选 GitHub 加速前缀
 	AutoBackup   bool   `json:"auto_backup"`
 }
 
 type Node struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
-	Protocol  string `json:"protocol"`
-	Core      string `json:"core"`
-	Transport string `json:"transport"`
-	Mode      string `json:"mode"`
-	Enabled   bool   `json:"enabled"`
-
-	Listen    string `json:"listen"`
-	Port      int    `json:"port"`
-	Path      string `json:"path"`
-	XHTTPMode string `json:"xhttp_mode"`
-	Domain    string `json:"domain"`
-	SNI       string `json:"sni"`
+	Protocol  string `json:"protocol"`  // vless, vmess, trojan, ss, anytls, hysteria2, tuic, shadowtls, naive
+	Core      string `json:"core"`      // xray | sing-box
+	Transport string `json:"transport"` // xhttp, grpc, ws, tcp, udp
+	Mode      string `json:"mode"`      // cdn | direct
 
 	Security          string `json:"security"`
 	Flow              string `json:"flow"`
@@ -57,12 +49,22 @@ type Node struct {
 	RealityPublicKey  string `json:"reality_public_key"`
 	RealityShortID    string `json:"reality_short_id"`
 	Fingerprint       string `json:"fingerprint"`
+	Enabled           bool   `json:"enabled"`
 
+	// 监听与入口
+	Listen    string `json:"listen"`     // 127.0.0.1 (CDN) | :: 或 0.0.0.0 (直连)
+	Port      int    `json:"port"`       // 内部回源端口或直连公网端口
+	Path      string `json:"path"`       // XHTTP/WS/gRPC 路径
+	XHTTPMode string `json:"xhttp_mode"` // auto | packet-up | stream-one 等
+	Domain    string `json:"domain"`     // 节点域名 (直连域名或 CF 域名)
+	SNI       string `json:"sni"`        // TLS SNI
+
+	// 认证与 TLS
 	UUID           string `json:"uuid"`
 	Password       string `json:"password"`
-	Method         string `json:"method"`
-	TLSType        string `json:"tls_type"`
-	SkipCertVerify *bool  `json:"skip_cert_verify"`
+	Method         string `json:"method"`           // SS 加密方式
+	TLSType        string `json:"tls_type"`         // none | origin_ca | acme
+	SkipCertVerify *bool  `json:"skip_cert_verify"` // nil 时默认跳过验证
 	CertFile       string `json:"cert_file"`
 	KeyFile        string `json:"key_file"`
 }
@@ -114,6 +116,7 @@ func (s *State) Save() error {
 	return os.Rename(tmp, StatePath)
 }
 
+// CheckPortConflict 检查端口是否已被已启用节点占用
 func (s *State) CheckPortConflict(port int, excludeID string) bool {
 	for _, n := range s.Nodes {
 		if !n.Enabled || n.ID == excludeID {
