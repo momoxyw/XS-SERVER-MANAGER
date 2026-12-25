@@ -2,9 +2,14 @@ package main
 
 import (
 	"bufio"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -124,6 +129,43 @@ func restartEnabledCores(st *config.State) {
 	}
 }
 
+func newUUIDv4() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func generateX25519Keypair() (priv, pub string) {
+	// 优先调用本机 xray x25519，确保与内核格式 100% 一致
+	if out, err := exec.Command(config.BinDir+"/xray", "x25519").Output(); err == nil {
+		txt := string(out)
+		rePriv := regexp.MustCompile(`(?i)private\s*key:\s*([A-Za-z0-9_-]+)`)
+		rePub := regexp.MustCompile(`(?i)public\s*key:\s*([A-Za-z0-9_-]+)`)
+		mPriv := rePriv.FindStringSubmatch(txt)
+		mPub := rePub.FindStringSubmatch(txt)
+		if len(mPriv) == 2 && len(mPub) == 2 {
+			return mPriv[1], mPub[1]
+		}
+	}
+	curve := ecdh.X25519()
+	key, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", ""
+	}
+	priv = base64.RawURLEncoding.EncodeToString(key.Bytes())
+	pub = base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
+	return priv, pub
+}
+
 func menuCore(r *bufio.Reader, st *config.State) {
 	fmt.Printf("状态 -> xray: %s | sing-box: %s\n", core.Status("xray"), core.Status("sing-box"))
 	fmt.Println("a) 安装/更新 Xray  b) 安装/更新 sing-box  c) 卸载 Xray  d) 卸载 sing-box  e) 重启已启用核心")
@@ -192,45 +234,70 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 			if realitySNI == "" {
 				realitySNI = "www.microsoft.com"
 			}
-			realityPrivKey = readLine(r, "Reality PrivateKey: ")
-			realityPubKey = readLine(r, "Reality PublicKey: ")
-			realityShortID = readLine(r, "Reality ShortID (可空): ")
+			realityPrivKey = readLine(r, "Reality PrivateKey (留空自动生成): ")
+			realityPubKey = readLine(r, "Reality PublicKey (留空自动生成): ")
+			if realityPrivKey == "" || realityPubKey == "" {
+				genPriv, genPub := generateX25519Keypair()
+				if realityPrivKey == "" {
+					realityPrivKey = genPriv
+				}
+				if realityPubKey == "" {
+					realityPubKey = genPub
+				}
+				fmt.Printf("已自动生成 Reality 密钥对 -> PublicKey: %s\n", realityPubKey)
+			}
+			realityShortID = readLine(r, "Reality ShortID (留空自动生成): ")
+			if realityShortID == "" {
+				realityShortID = randomHex(4)
+				fmt.Printf("已自动生成 ShortID: %s\n", realityShortID)
+			}
 			fingerprint = readLine(r, "Fingerprint (默认 chrome): ")
 			if fingerprint == "" {
 				fingerprint = "chrome"
 			}
 		}
 
-		uuidVal := readLine(r, "UUID(可空): ")
+		pqEnabled := strings.EqualFold(readLine(r, "启用抗量子标记/实验参数? (y/N): "), "y")
+
+		uuidVal := readLine(r, "UUID(留空自动生成): ")
+		if uuidVal == "" && (proto == "vless" || proto == "vmess") {
+			uuidVal = newUUIDv4()
+			fmt.Printf("已自动生成 UUID: %s\n", uuidVal)
+		}
 		pwd := readLine(r, "密码(可空): ")
+
 		listen := "127.0.0.1"
+		domain := st.Settings.Domain
 		if mode == "direct" {
 			listen = "::"
+			domain = ""
 		}
+
 		node := config.Node{
-			ID:                 fmt.Sprintf("n-%d", time.Now().Unix()),
-			Name:               name,
-			Protocol:           proto,
-			Core:               coreName,
-			Mode:               mode,
-			Transport:          transport,
-			Enabled:            true,
-			Listen:             listen,
-			Port:               port,
-			Path:               path,
-			XHTTPMode:          xhttpMode,
-			Domain:             st.Settings.Domain,
-			SNI:                realitySNI,
-			Security:           security,
-			Flow:               flow,
-			RealityDest:        realityDest,
-			RealityServerName:  realitySNI,
-			RealityPrivateKey:  realityPrivKey,
-			RealityPublicKey:   realityPubKey,
-			RealityShortID:     realityShortID,
-			Fingerprint:        fingerprint,
-			UUID:               uuidVal,
-			Password:           pwd,
+			ID:                fmt.Sprintf("n-%d", time.Now().Unix()),
+			Name:              name,
+			Protocol:          proto,
+			Core:              coreName,
+			Mode:              mode,
+			Transport:         transport,
+			Enabled:           true,
+			Listen:            listen,
+			Port:              port,
+			Path:              path,
+			XHTTPMode:         xhttpMode,
+			Domain:            domain,
+			SNI:               realitySNI,
+			Security:          security,
+			Flow:              flow,
+			RealityDest:       realityDest,
+			RealityServerName: realitySNI,
+			RealityPrivateKey: realityPrivKey,
+			RealityPublicKey:  realityPubKey,
+			RealityShortID:    realityShortID,
+			Fingerprint:       fingerprint,
+			PQEnabled:         pqEnabled,
+			UUID:              uuidVal,
+			Password:          pwd,
 		}
 		st.Nodes = append(st.Nodes, node)
 		mustPrintErr(st.Save())
