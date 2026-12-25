@@ -32,12 +32,24 @@ func normalizeProxyPath(p string) string {
 	return strings.TrimRight(p, "/")
 }
 
-func caddyPathMatcher(path string) string {
-	path = normalizeProxyPath(path)
-	if path == "" {
-		return "/*"
+func caddyMatcherName(prefix, path, suffix string) string {
+	raw := prefix + "_" + path + "_" + suffix
+	var b strings.Builder
+	prevUnderscore := false
+	for _, r := range strings.ToLower(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevUnderscore = false
+		} else if !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
 	}
-	return fmt.Sprintf("%s %s/*", path, path)
+	name := strings.Trim(b.String(), "_")
+	if name == "" {
+		return "route"
+	}
+	return name
 }
 
 func extractExistingTLSDirective(path string) string {
@@ -136,19 +148,20 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 			}
 			seen[key] = struct{}{}
 
+			matcher := caddyMatcherName(transport, path, fmt.Sprintf("%d", n.Port))
 			switch transport {
 			case "grpc":
 				svc := strings.Trim(path, "/")
-				fmt.Fprintf(&b, "\thandle /%s /%s/* {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
-					svc, svc, n.Port)
+				fmt.Fprintf(&b, "\t@%s path /%s /%s/*\n\thandle @%s {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
+					matcher, svc, svc, matcher, n.Port)
 			case "xhttp":
 				// 保留完整路径并以 h2c 透传给后端（不使用 handle_path 剥离前缀）
-				fmt.Fprintf(&b, "\thandle %s {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
-					caddyPathMatcher(path), n.Port)
+				fmt.Fprintf(&b, "\t@%s path %s %s/*\n\thandle @%s {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
+					matcher, path, path, matcher, n.Port)
 			case "ws":
 				// 保留完整路径透传给后端（不使用 handle_path 剥离前缀）
-				fmt.Fprintf(&b, "\thandle %s {\n\t\treverse_proxy 127.0.0.1:%d\n\t}\n",
-					caddyPathMatcher(path), n.Port)
+				fmt.Fprintf(&b, "\t@%s path %s %s/*\n\thandle @%s {\n\t\treverse_proxy 127.0.0.1:%d\n\t}\n",
+					matcher, path, path, matcher, n.Port)
 			}
 		}
 	}
