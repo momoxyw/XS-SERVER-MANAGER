@@ -46,6 +46,21 @@ func extractExistingTLSDirective(path string) string {
 	return strings.TrimSpace(m)
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func backupFile(path string) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -54,8 +69,10 @@ func backupFile(path string) error {
 	if err != nil {
 		return err
 	}
-	bakPath := fmt.Sprintf("%s.bak.%d", path, time.Now().Unix())
-	return os.WriteFile(bakPath, data, 0o600)
+	_ = os.MkdirAll(config.BackupDir, 0o755)
+	base := filepath.Base(path)
+	bakPath := filepath.Join(config.BackupDir, fmt.Sprintf("%s.bak.%d", base, time.Now().Unix()))
+	return writeFileAtomic(bakPath, data, 0o600)
 }
 
 // RenderCaddy 渲染 Caddyfile；若 certDir 下存在证书或原 Caddyfile 有 tls 指令，则自动保留 Origin CA / 自签证书配置。
@@ -65,9 +82,11 @@ func RenderCaddy(s *config.State) string {
 
 func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 	var b strings.Builder
-	domain := strings.TrimSpace(s.Settings.Domain)
-	if domain == "" {
-		domain = ":443"
+	domain := ":443"
+	if s != nil {
+		if d := strings.TrimSpace(s.Settings.Domain); d != "" {
+			domain = d
+		}
 	}
 	fmt.Fprintf(&b, "%s {\n", domain)
 
@@ -85,31 +104,33 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 		fmt.Fprintf(&b, "\t%s\n", tlsLine)
 	}
 
-	seen := make(map[string]struct{})
-	for _, n := range s.Nodes {
-		if !n.Enabled || !strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") || n.Port <= 0 {
-			continue
-		}
-		path := normalizeProxyPath(n.Path)
-		if path == "" {
-			continue
-		}
-		transport := strings.ToLower(strings.TrimSpace(n.Transport))
-		key := transport + "|" + path
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
+	if s != nil {
+		seen := make(map[string]struct{})
+		for _, n := range s.Nodes {
+			if !n.Enabled || !strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") || n.Port <= 0 {
+				continue
+			}
+			path := normalizeProxyPath(n.Path)
+			if path == "" {
+				continue
+			}
+			transport := strings.ToLower(strings.TrimSpace(n.Transport))
+			key := fmt.Sprintf("%s|%s|%d", transport, path, n.Port)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
 
-		switch transport {
-		case "grpc":
-			svc := strings.Trim(path, "/")
-			fmt.Fprintf(&b, "\thandle /%s /%s/* {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
-				svc, svc, n.Port)
-		case "xhttp", "ws":
-			// 保留完整路径透传给后端（不使用 handle_path 剥离前缀）
-			fmt.Fprintf(&b, "\thandle %s {\n\t\treverse_proxy 127.0.0.1:%d\n\t}\n",
-				caddyPathMatcher(path), n.Port)
+			switch transport {
+			case "grpc":
+				svc := strings.Trim(path, "/")
+				fmt.Fprintf(&b, "\thandle /%s /%s/* {\n\t\treverse_proxy h2c://127.0.0.1:%d\n\t}\n",
+					svc, svc, n.Port)
+			case "xhttp", "ws":
+				// 保留完整路径透传给后端（不使用 handle_path 剥离前缀）
+				fmt.Fprintf(&b, "\thandle %s {\n\t\treverse_proxy 127.0.0.1:%d\n\t}\n",
+					caddyPathMatcher(path), n.Port)
+			}
 		}
 	}
 	fmt.Fprintf(&b, "\thandle {\n\t\trespond \"Not Found\" 404\n\t}\n}\n")
@@ -118,35 +139,41 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 
 func RenderNginx(s *config.State) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "server {\n\tlisten 443 ssl http2;\n\tlisten [::]:443 ssl http2;\n\tserver_name %s;\n\n", strings.TrimSpace(s.Settings.Domain))
+	domain := ""
+	if s != nil {
+		domain = strings.TrimSpace(s.Settings.Domain)
+	}
+	fmt.Fprintf(&b, "server {\n\tlisten 443 ssl http2;\n\tlisten [::]:443 ssl http2;\n\tserver_name %s;\n\n", domain)
 	fmt.Fprintf(&b, "\tssl_certificate %s/fullchain.pem;\n\tssl_certificate_key %s/privkey.pem;\n\n", config.CertDir, config.CertDir)
 
-	seen := make(map[string]struct{})
-	for _, n := range s.Nodes {
-		if !n.Enabled || !strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") || n.Port <= 0 {
-			continue
-		}
-		path := normalizeProxyPath(n.Path)
-		if path == "" {
-			continue
-		}
-		transport := strings.ToLower(strings.TrimSpace(n.Transport))
-		key := transport + "|" + path
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
+	if s != nil {
+		seen := make(map[string]struct{})
+		for _, n := range s.Nodes {
+			if !n.Enabled || !strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") || n.Port <= 0 {
+				continue
+			}
+			path := normalizeProxyPath(n.Path)
+			if path == "" {
+				continue
+			}
+			transport := strings.ToLower(strings.TrimSpace(n.Transport))
+			key := fmt.Sprintf("%s|%s|%d", transport, path, n.Port)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
 
-		switch transport {
-		case "grpc":
-			fmt.Fprintf(&b, "\tlocation /%s {\n\t\tgrpc_pass grpc://127.0.0.1:%d;\n\t}\n\n",
-				strings.Trim(path, "/"), n.Port)
-		case "xhttp":
-			fmt.Fprintf(&b, "\tlocation %s {\n\t\tproxy_pass http://127.0.0.1:%d;\n\t\tproxy_http_version 1.1;\n\t\tproxy_buffering off;\n\t\tproxy_request_buffering off;\n\t\tproxy_set_header Host $host;\n\t}\n\n",
-				path, n.Port)
-		case "ws":
-			fmt.Fprintf(&b, "\tlocation %s {\n\t\tproxy_pass http://127.0.0.1:%d;\n\t\tproxy_http_version 1.1;\n\t\tproxy_set_header Upgrade $http_upgrade;\n\t\tproxy_set_header Connection \"upgrade\";\n\t\tproxy_set_header Host $host;\n\t}\n\n",
-				path, n.Port)
+			switch transport {
+			case "grpc":
+				fmt.Fprintf(&b, "\tlocation /%s {\n\t\tgrpc_pass grpc://127.0.0.1:%d;\n\t}\n\n",
+					strings.Trim(path, "/"), n.Port)
+			case "xhttp":
+				fmt.Fprintf(&b, "\tlocation %s {\n\t\tproxy_pass http://127.0.0.1:%d;\n\t\tproxy_http_version 1.1;\n\t\tproxy_buffering off;\n\t\tproxy_request_buffering off;\n\t\tproxy_set_header Host $host;\n\t}\n\n",
+					path, n.Port)
+			case "ws":
+				fmt.Fprintf(&b, "\tlocation %s {\n\t\tproxy_pass http://127.0.0.1:%d;\n\t\tproxy_http_version 1.1;\n\t\tproxy_set_header Upgrade $http_upgrade;\n\t\tproxy_set_header Connection \"upgrade\";\n\t\tproxy_set_header Host $host;\n\t}\n\n",
+					path, n.Port)
+			}
 		}
 	}
 	b.WriteString("}\n")
@@ -163,20 +190,24 @@ func runCmd(name string, args ...string) error {
 
 // Switch 一键切换反代 (caddy | nginx)
 func Switch(s *config.State, target string) error {
+	if s == nil {
+		return fmt.Errorf("状态为空")
+	}
 	target = strings.ToLower(strings.TrimSpace(target))
 	switch target {
 	case "caddy":
-		oldData, hadOld := os.ReadFile(caddyFilePath)
+		oldData, readErr := os.ReadFile(caddyFilePath)
+		hadOld := readErr == nil
 		existingTLS := extractExistingTLSDirective(caddyFilePath)
 		_ = backupFile(caddyFilePath)
 
 		rendered := renderCaddyWithTLS(s, existingTLS)
-		if err := os.WriteFile(caddyFilePath, []byte(rendered), 0o644); err != nil {
+		if err := writeFileAtomic(caddyFilePath, []byte(rendered), 0o644); err != nil {
 			return fmt.Errorf("写入 Caddyfile 失败: %w", err)
 		}
-		if err := runCmd("caddy", "validate", "--config", caddyFilePath); err != nil {
-			if hadOld == nil {
-				_ = os.WriteFile(caddyFilePath, oldData, 0o644)
+		if err := runCmd("caddy", "validate", "--config", caddyFilePath, "--adapter", "caddyfile"); err != nil {
+			if hadOld {
+				_ = writeFileAtomic(caddyFilePath, oldData, 0o644)
 			}
 			return fmt.Errorf("Caddyfile 校验失败（已回滚）: %w", err)
 		}
@@ -188,15 +219,16 @@ func Switch(s *config.State, target string) error {
 			return err
 		}
 	case "nginx":
-		oldData, hadOld := os.ReadFile(nginxConfPath)
+		oldData, readErr := os.ReadFile(nginxConfPath)
+		hadOld := readErr == nil
 		_ = backupFile(nginxConfPath)
 
-		if err := os.WriteFile(nginxConfPath, []byte(RenderNginx(s)), 0o644); err != nil {
+		if err := writeFileAtomic(nginxConfPath, []byte(RenderNginx(s)), 0o644); err != nil {
 			return fmt.Errorf("写入 Nginx 配置失败: %w", err)
 		}
 		if err := runCmd("nginx", "-t"); err != nil {
-			if hadOld == nil {
-				_ = os.WriteFile(nginxConfPath, oldData, 0o644)
+			if hadOld {
+				_ = writeFileAtomic(nginxConfPath, oldData, 0o644)
 			}
 			return fmt.Errorf("Nginx 配置校验失败（已回滚）: %w", err)
 		}
