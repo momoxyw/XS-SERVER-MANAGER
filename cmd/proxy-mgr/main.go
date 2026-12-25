@@ -536,6 +536,7 @@ func menuBackup(r *bufio.Reader, st *config.State) {
 		*st = *reloaded
 		mustPrintErr(nodes.RenderAll(st))
 		restartEnabledCores(st)
+		mustPrintErr(proxy.Sync(st))
 	}
 }
 
@@ -573,7 +574,10 @@ func menuSettings(r *bufio.Reader, st *config.State) {
 	gh := readLine(r, "GitHub 加速前缀(留空清空): ")
 	st.Settings.GHProxy = gh
 	if readLine(r, "升级管理器到 latest? (y/N): ") == "y" {
-		_ = exec.Command("bash", "-c", "curl -fsSL https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh -o /tmp/pmgr-up.sh && sed -i 's/\\r$//' /tmp/pmgr-up.sh && bash /tmp/pmgr-up.sh").Run()
+		cmdStr := fmt.Sprintf("curl -fsSL \"https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh?t=%d\" -o /tmp/pmgr-up.sh && tr -d '\\r' < /tmp/pmgr-up.sh > /tmp/pmgr-up.lf.sh && mv /tmp/pmgr-up.lf.sh /tmp/pmgr-up.sh && GH_PROXY=%q bash /tmp/pmgr-up.sh", time.Now().Unix(), st.Settings.GHProxy)
+		if err := exec.Command("bash", "-c", cmdStr).Run(); err != nil {
+			fmt.Println("升级失败:", err)
+		}
 	}
 	mustPrintErr(st.Save())
 }
