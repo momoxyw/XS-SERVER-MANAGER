@@ -109,12 +109,7 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 	sec := nodeSecurity(n)
 
 	if mode == "direct" {
-		pubIP := detectPublicIP()
-		if pubIP != "" {
-			host = pubIP
-		} else {
-			host = firstNonEmpty(n.Domain, "127.0.0.1")
-		}
+		host = firstNonEmpty(n.Domain, detectPublicIP(), "127.0.0.1")
 		if sec == "reality" {
 			sni = firstNonEmpty(n.RealityServerName, n.SNI, "www.microsoft.com")
 		} else {
@@ -127,7 +122,6 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 		return host, sni, port
 	}
 
-	// cdn 模式优先走域名
 	host = firstNonEmpty(n.Domain, globalDomain, "127.0.0.1")
 	sni = firstNonEmpty(n.SNI, n.Domain, globalDomain)
 	port = 443
@@ -378,6 +372,11 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 				}
 			} else {
 				tlsCfg["insecure"] = skipVerify
+			}
+			if n.PQEnabled {
+				tlsCfg["pq"] = map[string]interface{}{
+					"enabled": true,
+				}
 			}
 
 			var trCfg map[string]interface{}
