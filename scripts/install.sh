@@ -39,7 +39,7 @@ if [[ "${#missing_pkgs[@]}" -gt 0 ]]; then
     apt-get update -y
     apt-get install -y ca-certificates "${missing_pkgs[@]}"
   else
-    echo "缺少依赖: ${missing_pkgs[*]}，请手动安装后重试" >&2
+    echo "缺少依赖: ${missing_pkgs[*]}，请手动安装后再重试" >&2
     exit 1
   fi
 fi
