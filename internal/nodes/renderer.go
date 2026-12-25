@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
@@ -19,26 +20,45 @@ func RenderAll(s *config.State) error {
 	return renderSingBox(s)
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 func renderXray(s *config.State) error {
 	inbounds := []map[string]any{}
 	for _, n := range s.Nodes {
 		if !n.Enabled || n.Core != "xray" {
 			continue
 		}
-		listen := n.Listen
-		if listen == "" {
-			listen = "127.0.0.1"
-		}
+		listen := firstNonEmpty(n.Listen, "127.0.0.1")
+		proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+		transport := strings.ToLower(strings.TrimSpace(n.Transport))
+		sec := strings.ToLower(firstNonEmpty(n.Security, n.TLSType))
+
 		inb := map[string]any{
 			"tag":      n.ID,
 			"listen":   listen,
 			"port":     n.Port,
-			"protocol": n.Protocol,
+			"protocol": proto,
 		}
-		switch n.Protocol {
+
+		switch proto {
 		case "vless":
+			flow := ""
+			if sec == "reality" {
+				flow = firstNonEmpty(n.Flow, "xtls-rprx-vision")
+			}
+			client := map[string]any{"id": n.UUID}
+			if flow != "" {
+				client["flow"] = flow
+			}
 			inb["settings"] = map[string]any{
-				"clients":    []map[string]any{{"id": n.UUID}},
+				"clients":    []map[string]any{client},
 				"decryption": "none",
 			}
 		case "vmess":
@@ -57,22 +77,45 @@ func renderXray(s *config.State) error {
 			}
 		}
 
-		// 传输层
-		switch n.Transport {
-		case "xhttp":
-			inb["streamSettings"] = map[string]any{
-				"network":       "xhttp",
-				"xhttpSettings": map[string]any{"path": n.Path, "mode": "auto"},
+		// 传输层与安全层
+		if proto == "vless" && sec == "reality" {
+			netType := firstNonEmpty(transport, "tcp")
+			dest := firstNonEmpty(n.RealityDest, "www.microsoft.com:443")
+			sni := firstNonEmpty(n.RealityServerName, n.SNI, "www.microsoft.com")
+			shortIDs := []string{""}
+			if sid := strings.TrimSpace(n.RealityShortID); sid != "" {
+				shortIDs = append(shortIDs, sid)
 			}
-		case "grpc":
 			inb["streamSettings"] = map[string]any{
-				"network":      "grpc",
-				"grpcSettings": map[string]any{"serviceName": n.Path},
+				"network":  netType,
+				"security": "reality",
+				"realitySettings": map[string]any{
+					"show":        false,
+					"dest":        dest,
+					"xver":        0,
+					"serverNames": []string{sni},
+					"privateKey":  strings.TrimSpace(n.RealityPrivateKey),
+					"shortIds":    shortIDs,
+				},
 			}
-		case "ws":
-			inb["streamSettings"] = map[string]any{
-				"network":    "ws",
-				"wsSettings": map[string]any{"path": n.Path},
+		} else {
+			switch transport {
+			case "xhttp":
+				mode := firstNonEmpty(n.XHTTPMode, "auto")
+				inb["streamSettings"] = map[string]any{
+					"network":       "xhttp",
+					"xhttpSettings": map[string]any{"path": n.Path, "mode": mode},
+				}
+			case "grpc":
+				inb["streamSettings"] = map[string]any{
+					"network":      "grpc",
+					"grpcSettings": map[string]any{"serviceName": n.Path},
+				}
+			case "ws":
+				inb["streamSettings"] = map[string]any{
+					"network":    "ws",
+					"wsSettings": map[string]any{"path": n.Path},
+				}
 			}
 		}
 		inbounds = append(inbounds, inb)
@@ -92,10 +135,7 @@ func renderSingBox(s *config.State) error {
 		if !n.Enabled || n.Core != "sing-box" {
 			continue
 		}
-		listen := n.Listen
-		if listen == "" {
-			listen = "::"
-		}
+		listen := firstNonEmpty(n.Listen, "::")
 		inb := map[string]any{
 			"type":        n.Protocol,
 			"tag":         n.ID,
