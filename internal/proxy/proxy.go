@@ -185,6 +185,8 @@ func RenderCaddy(s *config.State) string {
 
 func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 	var b strings.Builder
+	b.WriteString("{\n\tauto_https disable_redirects\n}\n\n")
+
 	domain := ":443"
 	if s != nil {
 		if d := strings.TrimSpace(s.Settings.Domain); d != "" {
