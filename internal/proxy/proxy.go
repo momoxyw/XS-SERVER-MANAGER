@@ -550,21 +550,38 @@ func caddyArch() string {
 	}
 }
 
+func downloadWithProxyFallback(directURL, tmpFile string) error {
+	if proxyPrefix := strings.TrimSpace(os.Getenv("GH_PROXY")); proxyPrefix != "" {
+		if !strings.HasSuffix(proxyPrefix, "/") {
+			proxyPrefix += "/"
+		}
+		proxiedURL := proxyPrefix + directURL
+		fmt.Printf("[下载] 尝试代理: %s\n", proxiedURL)
+		err := runCmdStream("curl", "-fsSL", "--connect-timeout", "8", "--max-time", "45", "--retry", "1", "--retry-delay", "1", proxiedURL, "-o", tmpFile)
+		if err == nil {
+			return nil
+		}
+		_ = os.Remove(tmpFile)
+		fmt.Printf("[回落] 代理下载失败或超时，改用直连: %v\n", err)
+	}
+
+	fmt.Printf("[下载] 直连: %s\n", directURL)
+	err := runCmdStream("curl", "-fsSL", "--connect-timeout", "10", "--max-time", "90", "--retry", "1", "--retry-delay", "2", directURL, "-o", tmpFile)
+	if err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
+}
+
 func installCaddyBinaryFallback() error {
 	arch := caddyArch()
 	tmpFile := fmt.Sprintf("/tmp/caddy.%d", time.Now().UnixNano())
 	defer func() { _ = os.Remove(tmpFile) }()
 
-	url := fmt.Sprintf("https://caddyserver.com/api/download?os=linux&arch=%s", arch)
-	if prefix := strings.TrimSpace(os.Getenv("GH_PROXY")); prefix != "" {
-		if !strings.HasSuffix(prefix, "/") {
-			prefix += "/"
-		}
-		url = prefix + url
-	}
-
+	directURL := fmt.Sprintf("https://caddyserver.com/api/download?os=linux&arch=%s", arch)
 	fmt.Printf("[回退] 下载 Caddy 静态二进制 (%s)...\n", arch)
-	if err := runCmdStream("curl", "-fsSL", "--connect-timeout", "10", "--max-time", "90", url, "-o", tmpFile); err != nil {
+	if err := downloadWithProxyFallback(directURL, tmpFile); err != nil {
 		return fmt.Errorf("静态二进制下载失败: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(caddyBinPath), 0o755); err != nil {
