@@ -655,3 +655,138 @@ func Uninstall(coreName string) error {
 	_ = os.Remove(filepath.Join(config.BinDir, spec.BinaryName))
 	return exec.Command("systemctl", "daemon-reload").Run()
 }
+
+// PurgeAll 彻底卸载 xray、sing-box、caddy、nginx 及遗留服务，并清空数据与入口。
+func PurgeAll(extraBinPaths ...string) error {
+	var errs []string
+
+	for _, name := range []string{"xray", "sing-box"} {
+		if err := Uninstall(name); err != nil {
+			errs = append(errs, fmt.Sprintf("卸载 %s 失败: %v", name, err))
+		}
+	}
+
+	extraUnits := []string{
+		legacyXrayUnitName,
+		"caddy.service",
+		"caddy",
+		"nginx.service",
+		"nginx",
+		"sing-box.service",
+		"sing-box",
+		"singbox.service",
+		"singbox",
+	}
+	for _, u := range extraUnits {
+		_ = exec.Command("systemctl", "stop", u).Run()
+		_ = exec.Command("systemctl", "disable", u).Run()
+	}
+
+	unitGlobs := []string{
+		"/etc/systemd/system/proxy-mgr-*.service",
+		"/etc/systemd/system/xray*.service",
+		"/etc/systemd/system/sing-box*.service",
+		"/etc/systemd/system/singbox*.service",
+		"/etc/systemd/system/caddy*.service",
+	}
+	for _, pattern := range unitGlobs {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, unitPath := range matches {
+			unitName := filepath.Base(unitPath)
+			_ = exec.Command("systemctl", "disable", "--now", unitName).Run()
+			if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Sprintf("删除 %s 失败: %v", unitPath, err))
+			}
+		}
+	}
+	_ = exec.Command("systemctl", "daemon-reload").Run()
+	_ = exec.Command("systemctl", "reset-failed").Run()
+
+	// 清理残留核心与反代进程（排除当前面板进程）
+	selfPID := os.Getpid()
+	for _, procName := range []string{"xray", "sing-box", "singbox", "caddy", "nginx"} {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			break
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if name == "" || name[0] < '0' || name[0] > '9' {
+				continue
+			}
+			var pid int
+			if _, err := fmt.Sscanf(name, "%d", &pid); err != nil || pid == selfPID {
+				continue
+			}
+			cmdBytes, err := os.ReadFile(filepath.Join("/proc", name, "cmdline"))
+			if err != nil || len(cmdBytes) == 0 {
+				continue
+			}
+			argv0 := strings.Split(string(cmdBytes), "\x00")[0]
+			if filepath.Base(argv0) == procName {
+				_ = exec.Command("kill", "-TERM", strconv.Itoa(pid)).Run()
+			}
+		}
+	}
+
+	dirsToRemove := []string{
+		config.BaseDir,
+		"/usr/local/etc/xray",
+		"/etc/xray",
+		"/etc/sing-box",
+		"/etc/caddy",
+		"/etc/nginx",
+	}
+	for _, dir := range dirsToRemove {
+		if err := os.RemoveAll(dir); err != nil {
+			errs = append(errs, fmt.Sprintf("删除目录 %s 失败: %v", dir, err))
+		}
+	}
+
+	filesToRemove := []string{
+		"/usr/local/bin/xray",
+		"/usr/bin/xray",
+		"/usr/local/bin/sing-box",
+		"/usr/local/bin/singbox",
+		"/usr/bin/sing-box",
+		"/usr/local/bin/caddy",
+		"/usr/bin/caddy",
+		"/usr/sbin/nginx",
+		"/usr/local/bin/proxy-mgr",
+		"/usr/local/bin/xs-manager",
+	}
+	filesToRemove = append(filesToRemove, extraBinPaths...)
+	if exe, err := os.Executable(); err == nil {
+		filesToRemove = append(filesToRemove, exe)
+	}
+
+	seen := make(map[string]struct{}, len(filesToRemove))
+	for _, p := range filesToRemove {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+
+		if _, err := os.Lstat(p); err != nil {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Sprintf("删除文件 %s 失败: %v", p, err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
