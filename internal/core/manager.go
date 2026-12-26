@@ -41,12 +41,62 @@ var httpClient = &http.Client{
 	Timeout: 60 * time.Second,
 }
 
+var proxyClient = &http.Client{
+	Timeout: 25 * time.Second,
+}
+
 type ghRelease struct {
 	TagName string `json:"tag_name"`
 	Assets  []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
 	} `json:"assets"`
+}
+
+func buildProxyURL(proxyPrefix, rawURL string) string {
+	p := strings.TrimSpace(proxyPrefix)
+	if p == "" {
+		return ""
+	}
+	return strings.TrimRight(p, "/") + "/" + rawURL
+}
+
+func fetchRelease(client *http.Client, url string) (ghRelease, error) {
+	var rel ghRelease
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return rel, err
+	}
+	req.Header.Set("User-Agent", "proxy-mgr")
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return rel, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return rel, fmt.Errorf("查询 Release 失败 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+		return rel, err
+	}
+	return rel, nil
+}
+
+func fetchReleaseWithFallback(directAPIURL, ghProxy string) (ghRelease, error) {
+	if proxiedURL := buildProxyURL(ghProxy, directAPIURL); proxiedURL != "" {
+		fmt.Printf("[%s] 尝试通过代理查询 Release: %s\n", directAPIURL, proxiedURL)
+		if rel, err := fetchRelease(proxyClient, proxiedURL); err == nil {
+			return rel, nil
+		} else {
+			fmt.Printf("[%s] 代理查询失败或超时，回落直连: %v\n", directAPIURL, err)
+		}
+	}
+	return fetchRelease(httpClient, directAPIURL)
 }
 
 func InstallOrUpdate(coreName, ghProxy string) error {
@@ -57,36 +107,14 @@ func InstallOrUpdate(coreName, ghProxy string) error {
 	}
 
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", spec.Repo)
-	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+	rel, err := fetchReleaseWithFallback(apiURL, ghProxy)
 	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "proxy-mgr")
-	req.Header.Set("Accept", "application/vnd.github+json")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("查询 Release 失败 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
 		return err
 	}
 
 	assetURL, err := matchAsset(spec.Name, rel)
 	if err != nil {
 		return err
-	}
-	proxy := strings.TrimSpace(ghProxy)
-	if proxy != "" {
-		assetURL = strings.TrimRight(proxy, "/") + "/" + assetURL
 	}
 
 	tmpDir, err := os.MkdirTemp("", "pmgr-"+spec.Name+"-*")
@@ -96,7 +124,7 @@ func InstallOrUpdate(coreName, ghProxy string) error {
 	defer os.RemoveAll(tmpDir)
 
 	archive := filepath.Join(tmpDir, filepath.Base(assetURL))
-	if err := downloadFile(assetURL, archive); err != nil {
+	if err := downloadWithProxyFallback(assetURL, ghProxy, archive); err != nil {
 		return err
 	}
 
@@ -142,14 +170,35 @@ func matchAsset(name string, rel ghRelease) (string, error) {
 	return "", fmt.Errorf("未找到匹配 %s (%s) 的发布包", name, arch)
 }
 
-func downloadFile(rawURL, dst string) error {
+func downloadWithProxyFallback(directURL, ghProxy, dst string) error {
+	if proxiedURL := buildProxyURL(ghProxy, directURL); proxiedURL != "" {
+		fmt.Printf("[下载] 尝试代理: %s\n", proxiedURL)
+		if err := downloadFileWithClient(proxyClient, proxiedURL, dst); err == nil {
+			return nil
+		} else {
+			_ = os.Remove(dst + ".part")
+			_ = os.Remove(dst)
+			fmt.Printf("[回落] 代理下载失败或超时，改用直连: %v\n", err)
+		}
+	}
+
+	fmt.Printf("[下载] 直连: %s\n", directURL)
+	if err := downloadFileWithClient(httpClient, directURL, dst); err != nil {
+		_ = os.Remove(dst + ".part")
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
+func downloadFileWithClient(client *http.Client, rawURL, dst string) error {
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "proxy-mgr")
 
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
