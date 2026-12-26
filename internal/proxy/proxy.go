@@ -670,6 +670,28 @@ func InstallOrUpdate(target string) error {
 	}
 }
 
+func restartCaddyAfterUpgrade() error {
+	bin := resolveCaddyBin()
+	if err := ensureCaddyUnit(bin); err != nil {
+		return err
+	}
+	if _, err := os.Stat(caddyFilePath); err != nil {
+		fmt.Printf("[提示] 未找到 %s，跳过自动重启（首次切换反代时会生成）\n", caddyFilePath)
+		return nil
+	}
+	if err := runCmd(bin, "validate", "--config", caddyFilePath, "--adapter", "caddyfile"); err != nil {
+		return fmt.Errorf("Caddyfile 校验未通过，跳过自动重启: %w", err)
+	}
+	// 二进制替换后必须 restart 才能加载新版本；若未启用则先 enable --now
+	if exec.Command("systemctl", "is-active", "--quiet", "caddy").Run() == nil {
+		return runCmd("systemctl", "restart", "caddy")
+	}
+	if exec.Command("systemctl", "is-enabled", "--quiet", "caddy").Run() == nil {
+		return runCmd("systemctl", "start", "caddy")
+	}
+	return nil
+}
+
 func Uninstall(target string, s *config.State) error {
 	target = strings.ToLower(strings.TrimSpace(target))
 	switch target {
