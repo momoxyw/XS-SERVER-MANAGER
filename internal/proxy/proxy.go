@@ -353,9 +353,21 @@ func isUnitMasked(unit string) bool {
 	return strings.Contains(string(out), "masked")
 }
 
+func isSymlinkToDevNull(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	target, err := os.Readlink(path)
+	return err == nil && target == "/dev/null"
+}
+
 func ensureCaddyUnit(binPath string) error {
-	if isUnitMasked("caddy.service") {
+	if isUnitMasked("caddy.service") || isSymlinkToDevNull(caddyUnitPath) {
 		_ = exec.Command("systemctl", "unmask", "caddy.service").Run()
+		if isSymlinkToDevNull(caddyUnitPath) {
+			_ = os.Remove(caddyUnitPath)
+		}
 	}
 	if _, err := os.Stat(caddyUnitPath); err != nil {
 		unit := fmt.Sprintf(`[Unit]
@@ -403,7 +415,13 @@ func resolveCaddyBin() string {
 
 func UnitStatus(target string) string {
 	target = strings.ToLower(strings.TrimSpace(target))
-	if _, err := exec.LookPath(target); err != nil {
+	if target == "caddy" {
+		if _, err := os.Stat(caddyBinPath); err != nil {
+			if _, err2 := exec.LookPath("caddy"); err2 != nil {
+				return "未安装"
+			}
+		}
+	} else if _, err := exec.LookPath(target); err != nil {
 		return "未安装"
 	}
 	if exec.Command("systemctl", "is-active", "--quiet", target).Run() == nil {
@@ -417,37 +435,36 @@ func hasApt() bool {
 	return err == nil
 }
 
+// detectLegacyProxy 仅检测真正会造成冲突的残留（masked unit、多份二进制并存等），
+// 正常的同径已装版本视为可升级目标，不误报为历史残留。
 func detectLegacyProxy(target string) []LegacyFinding {
-	var candidates []LegacyFinding
+	var found []LegacyFinding
 	switch target {
 	case "caddy":
-		candidates = []LegacyFinding{
-			{Kind: "binary", Path: "/usr/bin/caddy", Note: "APT caddy binary"},
-			{Kind: "binary", Path: "/usr/local/bin/caddy", Note: "manual caddy binary"},
-			{Kind: "unit", Path: "/etc/systemd/system/caddy.service", Note: "existing caddy unit"},
-			{Kind: "unit", Path: "/lib/systemd/system/caddy.service", Note: "package caddy unit"},
+		if isSymlinkToDevNull(caddyUnitPath) || isUnitMasked("caddy.service") {
+			found = append(found, LegacyFinding{
+				Kind: "masked",
+				Path: caddyUnitPath,
+				Note: "masked -> /dev/null",
+			})
+		}
+		_, hasAptBin := os.Stat("/usr/bin/caddy")
+		_, hasLocalBin := os.Stat(caddyBinPath)
+		if hasAptBin == nil && hasLocalBin == nil {
+			found = append(found, LegacyFinding{
+				Kind: "binary",
+				Path: "/usr/bin/caddy",
+				Note: "duplicate APT binary alongside " + caddyBinPath,
+			})
 		}
 	case "nginx":
-		candidates = []LegacyFinding{
-			{Kind: "binary", Path: "/usr/sbin/nginx", Note: "existing nginx binary"},
-			{Kind: "unit", Path: "/etc/systemd/system/nginx.service", Note: "existing nginx unit"},
-			{Kind: "unit", Path: "/lib/systemd/system/nginx.service", Note: "package nginx unit"},
+		if isSymlinkToDevNull("/etc/systemd/system/nginx.service") || isUnitMasked("nginx.service") {
+			found = append(found, LegacyFinding{
+				Kind: "masked",
+				Path: "/etc/systemd/system/nginx.service",
+				Note: "masked -> /dev/null",
+			})
 		}
-	}
-
-	var found []LegacyFinding
-	for _, item := range candidates {
-		info, err := os.Lstat(item.Path)
-		if err != nil {
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if linkTarget, err := os.Readlink(item.Path); err == nil && linkTarget == "/dev/null" {
-				item.Kind = "masked"
-				item.Note = "masked -> /dev/null"
-			}
-		}
-		found = append(found, item)
 	}
 	return found
 }
@@ -489,7 +506,7 @@ func promptLegacyProxyAction(target string, findings []LegacyFinding) LegacyActi
 		}
 	}
 
-	fmt.Printf("\n[检测] 发现 %s 历史残留（%d 项）：\n", target, len(findings))
+	fmt.Printf("\n[检测] 发现 %s 冲突残留（%d 项）：\n", target, len(findings))
 	for _, f := range findings {
 		fmt.Printf("  - [%s] %s (%s)\n", f.Kind, f.Path, f.Note)
 	}
@@ -514,12 +531,15 @@ func handleLegacyProxy(target string) error {
 	if action == LegacyAbort {
 		return fmt.Errorf("已取消安装 %s", target)
 	}
-	if backupDir, err := backupLegacyProxy(target, findings); err == nil {
+	if backupDir, err := backupLegacyProxy(target, findings); err == nil && len(findings) > 0 {
 		fmt.Printf("[备份] 已备份至 %s\n", backupDir)
 	}
 	if action == LegacyKeep {
-		if target == "caddy" && isUnitMasked("caddy.service") {
+		if target == "caddy" && (isUnitMasked("caddy.service") || isSymlinkToDevNull(caddyUnitPath)) {
 			_ = exec.Command("systemctl", "unmask", "caddy.service").Run()
+			if isSymlinkToDevNull(caddyUnitPath) {
+				_ = os.Remove(caddyUnitPath)
+			}
 			_ = exec.Command("systemctl", "daemon-reload").Run()
 		}
 		return nil
@@ -580,7 +600,7 @@ func installCaddyBinaryFallback() error {
 	defer func() { _ = os.Remove(tmpFile) }()
 
 	directURL := fmt.Sprintf("https://caddyserver.com/api/download?os=linux&arch=%s", arch)
-	fmt.Printf("[回退] 下载 Caddy 静态二进制 (%s)...\n", arch)
+	fmt.Printf("[安装/升级] 下载 Caddy 静态二进制 (%s)...\n", arch)
 	if err := downloadWithProxyFallback(directURL, tmpFile); err != nil {
 		return fmt.Errorf("静态二进制下载失败: %w", err)
 	}
@@ -600,6 +620,21 @@ func installCaddyBinaryFallback() error {
 	return ensureCaddyUnit(caddyBinPath)
 }
 
+func installCaddyViaApt() error {
+	script := `set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -o Acquire::Retries=1 -o Acquire::http::Timeout=15
+apt-get install -y --no-install-recommends debian-keyring debian-archive-keyring apt-transport-https curl ca-certificates
+curl -1sLf --connect-timeout 10 --max-time 30 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf --connect-timeout 10 --max-time 30 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+apt-get update -o Acquire::Retries=1 -o Acquire::http::Timeout=15
+apt-get install -y --no-install-recommends caddy`
+	if err := runCmdStream("bash", "-c", script); err != nil {
+		return err
+	}
+	return ensureCaddyUnit(resolveCaddyBin())
+}
+
 func InstallOrUpdate(target string) error {
 	target = strings.ToLower(strings.TrimSpace(target))
 	if err := handleLegacyProxy(target); err != nil {
@@ -616,22 +651,20 @@ func InstallOrUpdate(target string) error {
 		}
 		return runCmdStream("env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "nginx")
 	case "caddy":
-		if hasApt() {
-			script := `set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -o Acquire::Retries=1 -o Acquire::http::Timeout=15
-apt-get install -y --no-install-recommends debian-keyring debian-archive-keyring apt-transport-https curl ca-certificates
-curl -1sLf --connect-timeout 10 --max-time 30 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf --connect-timeout 10 --max-time 30 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
-apt-get update -o Acquire::Retries=1 -o Acquire::http::Timeout=15
-apt-get install -y --no-install-recommends caddy`
-			if err := runCmdStream("bash", "-c", script); err == nil {
-				_ = ensureCaddyUnit(resolveCaddyBin())
+		if os.Getenv("PMGR_CADDY_USE_APT") == "1" && hasApt() {
+			if err := installCaddyViaApt(); err == nil {
 				return nil
 			}
 			fmt.Printf("[提示] APT 源安装失败，改用静态二进制回退\n")
 		}
-		return installCaddyBinaryFallback()
+		if err := installCaddyBinaryFallback(); err == nil {
+			return nil
+		}
+		if hasApt() {
+			fmt.Printf("[提示] 静态二进制下载失败，尝试 APT 源回退\n")
+			return installCaddyViaApt()
+		}
+		return fmt.Errorf("安装/升级 caddy 失败")
 	default:
 		return fmt.Errorf("不支持的反代类型: %s", target)
 	}
