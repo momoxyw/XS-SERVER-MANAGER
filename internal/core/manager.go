@@ -7,12 +7,19 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
+)
+
+const (
+	legacyXrayConfigPath = "/usr/local/etc/xray/config.json"
+	legacyXrayUnitName   = "xray.service"
 )
 
 type CoreSpec struct {
@@ -138,6 +145,16 @@ func InstallOrUpdate(coreName, ghProxy string) error {
 	}
 
 	fmt.Printf("[%s] 已安装/更新至 %s\n", spec.Name, rel.TagName)
+	if key == "xray" {
+		runtimeCfg := filepath.Join(config.RuntimeDir, "xray.json")
+		if _, err := os.Stat(runtimeCfg); err == nil {
+			if err := SyncAndRestartXray(runtimeCfg); err != nil {
+				fmt.Printf("[警告] 同步/重启 xray 失败: %v\n", err)
+			}
+		}
+	} else if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
+		_ = exec.Command("systemctl", "restart", spec.UnitName).Run()
+	}
 	return nil
 }
 
@@ -280,6 +297,118 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	return out.Close()
+}
+
+func copyAtomicWithMode(src, dst string, mode os.FileMode, gid int) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", dst, time.Now().UnixNano())
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if gid >= 0 {
+		_ = os.Chown(tmp, 0, gid)
+	}
+	_ = os.Chmod(tmp, mode)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func resolveXrayBinary() string {
+	candidates := []string{
+		filepath.Join(config.BinDir, "xray"),
+		"/usr/local/bin/xray",
+		"/usr/bin/xray",
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("xray"); err == nil {
+		return p
+	}
+	return "/usr/local/bin/xray"
+}
+
+func lookupXrayGID() int {
+	if g, err := user.LookupGroup("xray"); err == nil {
+		if gid, err := strconv.Atoi(g.Gid); err == nil {
+			return gid
+		}
+	}
+	return -1
+}
+
+func unitUsesLegacyXrayConfig() bool {
+	out, err := exec.Command("systemctl", "cat", legacyXrayUnitName).Output()
+	if err != nil {
+		return false
+	}
+	text := string(out)
+	return strings.Contains(text, legacyXrayConfigPath) && strings.Contains(text, "ExecStart=")
+}
+
+func validateXrayConfig(binPath, cfgPath string) error {
+	out, err := exec.Command(binPath, "run", "-test", "-c", cfgPath).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("xray 配置校验失败 (%s): %w (%s)", cfgPath, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// SyncAndRestartXray 在面板渲染完 runtime/xray.json 后调用，统一校验、同步生产路径并重启服务。
+func SyncAndRestartXray(runtimeCfgPath string) error {
+	if runtimeCfgPath == "" {
+		runtimeCfgPath = filepath.Join(config.RuntimeDir, "xray.json")
+	}
+	bin := resolveXrayBinary()
+	if err := validateXrayConfig(bin, runtimeCfgPath); err != nil {
+		return err
+	}
+
+	if _, err := os.Stat(legacyXrayConfigPath); err == nil && unitUsesLegacyXrayConfig() {
+		_ = os.MkdirAll(config.BackupDir, 0o755)
+		bak := filepath.Join(config.BackupDir, fmt.Sprintf("legacy-xray-config-%d.json.bak", time.Now().Unix()))
+		_ = copyAtomicWithMode(legacyXrayConfigPath, bak, 0o600, -1)
+
+		gid := lookupXrayGID()
+		if err := copyAtomicWithMode(runtimeCfgPath, legacyXrayConfigPath, 0o640, gid); err != nil {
+			return fmt.Errorf("同步 %s 失败: %w", legacyXrayConfigPath, err)
+		}
+		if out, err := exec.Command("systemctl", "restart", legacyXrayUnitName).CombinedOutput(); err != nil {
+			return fmt.Errorf("重启 %s 失败: %w (%s)", legacyXrayUnitName, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	spec := Specs["xray"]
+	if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
+		if out, err := exec.Command("systemctl", "restart", spec.UnitName).CombinedOutput(); err != nil {
+			return fmt.Errorf("重启 %s 失败: %w (%s)", spec.UnitName, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
 }
 
 func writeSystemdUnit(spec CoreSpec) error {
