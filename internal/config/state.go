@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -115,6 +117,7 @@ func normalizeDomainKey(domain string) string {
 	d := strings.ToLower(strings.TrimSpace(domain))
 	d = strings.TrimPrefix(d, "https://")
 	d = strings.TrimPrefix(d, "http://")
+	d = strings.TrimPrefix(d, "*.")
 	if idx := strings.IndexByte(d, '/'); idx >= 0 {
 		d = d[:idx]
 	}
@@ -134,8 +137,7 @@ func DefaultState() *State {
 	}
 }
 
-// LookupCFToken 按域名查找已记忆的 Cloudflare API Token；未命中时仅在域名为空时回退全局 Token。
-func (s *State) LookupCFToken(domain string) string {
+func (s *State) lookupCFTokenLocked(domain string) string {
 	d := normalizeDomainKey(domain)
 	if d != "" {
 		if s.Settings.CFDomainTokens != nil {
@@ -148,8 +150,7 @@ func (s *State) LookupCFToken(domain string) string {
 	return strings.TrimSpace(s.Settings.CFAPIToken)
 }
 
-// RememberCFToken 记录域名对应的 Cloudflare API Token，避免无域名时污染全局 Token。
-func (s *State) RememberCFToken(domain, token string) {
+func (s *State) rememberCFTokenLocked(domain, token string) {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
 		return
@@ -167,8 +168,21 @@ func (s *State) RememberCFToken(domain, token string) {
 	}
 }
 
-// Normalize 清洗历史/录入时的字段拼写、SS-2022 密钥合法性、路径格式与域名级 CF Token。
-func (s *State) Normalize() {
+// LookupCFToken 按域名查找已记忆的 Cloudflare API Token；未命中时仅在域名为空时回退全局 Token。
+func (s *State) LookupCFToken(domain string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lookupCFTokenLocked(domain)
+}
+
+// RememberCFToken 记录域名对应的 Cloudflare API Token，避免无域名时污染全局 Token。
+func (s *State) RememberCFToken(domain, token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rememberCFTokenLocked(domain, token)
+}
+
+func (s *State) normalizeLocked() {
 	if strings.TrimSpace(s.Settings.DefaultCore) == "" {
 		s.Settings.DefaultCore = "xray"
 	}
@@ -211,9 +225,9 @@ func (s *State) Normalize() {
 			targetDomain = normalizeDomainKey(n.Domain)
 		}
 		if strings.TrimSpace(n.CFAPIToken) != "" {
-			s.RememberCFToken(targetDomain, n.CFAPIToken)
+			s.rememberCFTokenLocked(targetDomain, n.CFAPIToken)
 		} else if n.ACMEEnabled || proto == "hysteria2" {
-			if tok := s.LookupCFToken(targetDomain); tok != "" {
+			if tok := s.lookupCFTokenLocked(targetDomain); tok != "" {
 				n.CFAPIToken = tok
 			} else if fallback := strings.TrimSpace(s.Settings.CFAPIToken); fallback != "" {
 				n.CFAPIToken = fallback
@@ -233,6 +247,13 @@ func (s *State) Normalize() {
 			}
 		}
 	}
+}
+
+// Normalize 清洗历史/录入时的字段拼写、SS-2022 密钥合法性、路径格式与域名级 CF Token。
+func (s *State) Normalize() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.normalizeLocked()
 }
 
 func Load() (*State, error) {
@@ -257,7 +278,7 @@ func (s *State) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.Normalize()
+	s.normalizeLocked()
 
 	if err := os.MkdirAll(filepath.Dir(StatePath), 0o755); err != nil {
 		return err
@@ -266,11 +287,15 @@ func (s *State) Save() error {
 	if err != nil {
 		return err
 	}
-	tmp := StatePath + ".tmp"
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", StatePath, os.Getpid(), time.Now().UnixNano())
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, StatePath)
+	if err := os.Rename(tmp, StatePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // CheckPortConflict 检查端口是否已被已启用节点占用
