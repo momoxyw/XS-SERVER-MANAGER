@@ -72,7 +72,7 @@ func main() {
 func printMenu(st *config.State) {
 	fmt.Printf("\n=== Proxy Manager (%s) | 反代:%s | 域名:%s ===\n",
 		Version, st.Settings.ReverseProxy, emptyDash(st.Settings.Domain))
-	fmt.Println("1. 核心管理 (Xray / sing-box)")
+	fmt.Println("1. 核心与反代管理 (Xray / sing-box / Caddy / Nginx)")
 	fmt.Println("2. 协议与节点管理")
 	fmt.Println("3. CDN 与反向代理 (Caddy / Nginx)")
 	fmt.Println("4. 直连入口管理 (端口/冲突/防火墙)")
@@ -208,20 +208,49 @@ func normalizeX25519PrivateKey(priv string) string {
 	return priv
 }
 
+func confirmUninstall(r *bufio.Reader, name string, st *config.State) bool {
+	if st != nil && strings.EqualFold(strings.TrimSpace(st.Settings.ReverseProxy), name) {
+		fmt.Printf("警告: %s 当前正被设为 ReverseProxy\n", name)
+	}
+	return strings.EqualFold(readLine(r, fmt.Sprintf("确认卸载 %s? (y/N): ", name)), "y")
+}
+
 func menuCore(r *bufio.Reader, st *config.State) {
-	fmt.Printf("状态 -> xray: %s | sing-box: %s\n", core.Status("xray"), core.Status("sing-box"))
-	fmt.Println("a) 安装/更新 Xray  b) 安装/更新 sing-box  c) 卸载 Xray  d) 卸载 sing-box  e) 重启已启用核心")
+	fmt.Printf("状态 -> xray: %s | sing-box: %s | caddy: %s | nginx: %s\n",
+		core.Status("xray"),
+		core.Status("sing-box"),
+		proxy.UnitStatus("caddy"),
+		proxy.UnitStatus("nginx"),
+	)
+	fmt.Println("核心: a) 安装/更新 Xray  b) 安装/更新 sing-box  c) 卸载 Xray  d) 卸载 sing-box  e) 重启已启用核心")
+	fmt.Println("反代: f) 安装/更新 Caddy  g) 安装/更新 Nginx  h) 卸载 Caddy  i) 卸载 Nginx")
 	switch readLine(r, "选择: ") {
 	case "a":
 		mustPrintErr(core.InstallOrUpdate("xray", st.Settings.GHProxy))
 	case "b":
 		mustPrintErr(core.InstallOrUpdate("sing-box", st.Settings.GHProxy))
 	case "c":
-		mustPrintErr(core.Uninstall("xray"))
+		if confirmUninstall(r, "xray", nil) {
+			mustPrintErr(core.Uninstall("xray"))
+		}
 	case "d":
-		mustPrintErr(core.Uninstall("sing-box"))
+		if confirmUninstall(r, "sing-box", nil) {
+			mustPrintErr(core.Uninstall("sing-box"))
+		}
 	case "e":
 		restartEnabledCores(st)
+	case "f":
+		mustPrintErr(proxy.InstallOrUpdate("caddy"))
+	case "g":
+		mustPrintErr(proxy.InstallOrUpdate("nginx"))
+	case "h":
+		if confirmUninstall(r, "caddy", st) {
+			mustPrintErr(proxy.Uninstall("caddy", st))
+		}
+	case "i":
+		if confirmUninstall(r, "nginx", st) {
+			mustPrintErr(proxy.Uninstall("nginx", st))
+		}
 	}
 }
 
@@ -534,8 +563,11 @@ func importOriginCert(r *bufio.Reader, st *config.State) error {
 		_ = os.WriteFile("/etc/caddy/certs/origin.key", keyPEM, 0o600)
 	}
 
-	if st != nil && strings.EqualFold(strings.TrimSpace(st.Settings.ReverseProxy), "caddy") {
-		return proxy.Switch(st, "caddy")
+	if st != nil {
+		rp := strings.ToLower(strings.TrimSpace(st.Settings.ReverseProxy))
+		if rp == "caddy" || rp == "nginx" {
+			return proxy.Sync(st)
+		}
 	}
 	return nil
 }
@@ -567,7 +599,6 @@ func readPEMInput(r *bufio.Reader, prompt, endMarker string) ([]byte, error) {
 	}
 	return []byte(out + "\n"), nil
 }
-
 
 func menuSubscription(st *config.State) {
 	fmt.Println("--- 分享链接 ---")
