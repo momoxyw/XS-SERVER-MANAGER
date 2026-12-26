@@ -399,7 +399,7 @@ func validateXrayConfig(binPath, cfgPath string) error {
 	return nil
 }
 
-func singBoxHasInbounds(cfgPath string) bool {
+func coreHasInbounds(cfgPath string) bool {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return false
@@ -439,10 +439,27 @@ func SyncAndRestartXray(runtimeCfgPath string) error {
 	}
 
 	spec := Specs["xray"]
+	if !coreHasInbounds(runtimeCfgPath) {
+		if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
+			_ = exec.Command("systemctl", "stop", spec.UnitName).Run()
+		}
+		return nil
+	}
+
+	if _, err := os.Stat("/etc/systemd/system/" + spec.UnitName); err != nil {
+		if err := writeSystemdUnit(spec); err != nil {
+			return err
+		}
+	}
+
 	if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
 		if out, err := exec.Command("systemctl", "restart", spec.UnitName).CombinedOutput(); err != nil {
 			return fmt.Errorf("重启 %s 失败: %w (%s)", spec.UnitName, err, strings.TrimSpace(string(out)))
 		}
+		return nil
+	}
+	if out, err := exec.Command("systemctl", "enable", "--now", spec.UnitName).CombinedOutput(); err != nil {
+		return fmt.Errorf("启用并启动 %s 失败: %w (%s)", spec.UnitName, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -454,7 +471,7 @@ func SyncAndRestartSingBox(runtimeCfgPath string) error {
 		runtimeCfgPath = filepath.Join(config.RuntimeDir, "singbox.json")
 	}
 	spec := Specs["sing-box"]
-	if !singBoxHasInbounds(runtimeCfgPath) {
+	if !coreHasInbounds(runtimeCfgPath) {
 		if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
 			_ = exec.Command("systemctl", "stop", spec.UnitName).Run()
 		}
