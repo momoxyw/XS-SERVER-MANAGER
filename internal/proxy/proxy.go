@@ -329,6 +329,7 @@ func runCmdStream(name string, args ...string) error {
 	done := make(chan struct{}, 2)
 	copyLines := func(r io.Reader, prefix string) {
 		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {
 			fmt.Printf("%s%s\n", prefix, scanner.Text())
 		}
@@ -513,8 +514,7 @@ func handleLegacyProxy(target string) error {
 	if action == LegacyAbort {
 		return fmt.Errorf("已取消安装 %s", target)
 	}
-	backupDir, err := backupLegacyProxy(target, findings)
-	if err == nil {
+	if backupDir, err := backupLegacyProxy(target, findings); err == nil {
 		fmt.Printf("[备份] 已备份至 %s\n", backupDir)
 	}
 	if action == LegacyKeep {
@@ -543,6 +543,8 @@ func caddyArch() string {
 	switch runtime.GOARCH {
 	case "arm64":
 		return "arm64"
+	case "386":
+		return "386"
 	default:
 		return "amd64"
 	}
@@ -577,9 +579,7 @@ func installCaddyBinaryFallback() error {
 			return wErr
 		}
 	}
-	if err := os.Chmod(caddyBinPath, 0o755); err != nil {
-		return err
-	}
+	_ = os.Chmod(caddyBinPath, 0o755)
 	return ensureCaddyUnit(caddyBinPath)
 }
 
@@ -611,9 +611,8 @@ apt-get install -y --no-install-recommends caddy`
 			if err := runCmdStream("bash", "-c", script); err == nil {
 				_ = ensureCaddyUnit(resolveCaddyBin())
 				return nil
-			} else {
-				fmt.Printf("[提示] APT 源安装失败，改用静态二进制回退: %v\n", err)
 			}
+			fmt.Printf("[提示] APT 源安装失败，改用静态二进制回退\n")
 		}
 		return installCaddyBinaryFallback()
 	default:
