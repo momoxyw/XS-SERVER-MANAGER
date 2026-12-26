@@ -143,8 +143,10 @@ func renderXray(s *config.State) error {
 		switch proto {
 		case "vless":
 			flow := ""
-			if sec == "reality" {
+			if sec == "reality" && transport != "xhttp" {
 				flow = firstNonEmpty(n.Flow, "xtls-rprx-vision")
+			} else if sec == "reality" {
+				flow = strings.TrimSpace(n.Flow)
 			}
 			client := map[string]any{"id": n.UUID}
 			if flow != "" {
@@ -180,7 +182,7 @@ func renderXray(s *config.State) error {
 			if sid := strings.TrimSpace(n.RealityShortID); sid != "" {
 				shortIDs = append(shortIDs, sid)
 			}
-			inb["streamSettings"] = map[string]any{
+			stream := map[string]any{
 				"network":  netType,
 				"security": "reality",
 				"realitySettings": map[string]any{
@@ -192,6 +194,14 @@ func renderXray(s *config.State) error {
 					"shortIds":    shortIDs,
 				},
 			}
+			if netType == "xhttp" {
+				mode := firstNonEmpty(n.XHTTPMode, "auto")
+				stream["xhttpSettings"] = map[string]any{
+					"path": normPath,
+					"mode": mode,
+				}
+			}
+			inb["streamSettings"] = stream
 		} else {
 			switch transport {
 			case "xhttp":
