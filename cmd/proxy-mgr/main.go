@@ -678,34 +678,82 @@ func menuDiagnostics(r *bufio.Reader, st *config.State) {
 }
 
 func menuSettings(r *bufio.Reader, st *config.State) {
-	domain := readLine(r, "主域名(留空不变): ")
-	if domain != "" {
-		st.Settings.Domain = domain
-	}
-	acmeEmail := readLine(r, "全局 ACME 邮箱(留空不变, '-' 清空): ")
-	if acmeEmail == "-" {
-		st.Settings.ACMEEmail = ""
-	} else if acmeEmail != "" {
-		st.Settings.ACMEEmail = acmeEmail
-	}
-	cfToken := readLine(r, "全局 Cloudflare DNS API Token(留空不变, '-' 清空): ")
-	if cfToken == "-" {
-		st.Settings.CFAPIToken = ""
-	} else if cfToken != "" {
-		st.Settings.CFAPIToken = cfToken
-		if st.Settings.Domain != "" {
-			st.RememberCFToken(st.Settings.Domain, cfToken)
+	for {
+		tokStatus := "未设置"
+		if strings.TrimSpace(st.Settings.CFAPIToken) != "" {
+			tokStatus = "已设置"
+		}
+		fmt.Println("\n--- 系统设置 ---")
+		fmt.Printf("a) 主域名: %s\n", emptyDash(st.Settings.Domain))
+		fmt.Printf("b) 全局 ACME 邮箱: %s\n", emptyDash(st.Settings.ACMEEmail))
+		fmt.Printf("c) 全局 Cloudflare DNS API Token: %s\n", tokStatus)
+		fmt.Printf("d) GitHub 加速前缀: %s\n", emptyDash(st.Settings.GHProxy))
+		fmt.Println("e) 升级管理器到 latest")
+		fmt.Println("0) 返回主菜单")
+
+		switch readLine(r, "请选择 [a-e / 0]: ") {
+		case "a":
+			domain := readLine(r, "新主域名 (留空不变, '-' 清空): ")
+			if domain == "-" {
+				st.Settings.Domain = ""
+				mustPrintErr(st.Save())
+				fmt.Println("已清空主域名。")
+			} else if domain != "" {
+				st.Settings.Domain = domain
+				mustPrintErr(st.Save())
+				fmt.Println("已更新主域名。")
+			}
+		case "b":
+			acmeEmail := readLine(r, "新全局 ACME 邮箱 (留空不变, '-' 清空): ")
+			if acmeEmail == "-" {
+				st.Settings.ACMEEmail = ""
+				mustPrintErr(st.Save())
+				fmt.Println("已清空全局 ACME 邮箱。")
+			} else if acmeEmail != "" {
+				st.Settings.ACMEEmail = acmeEmail
+				mustPrintErr(st.Save())
+				fmt.Println("已更新全局 ACME 邮箱。")
+			}
+		case "c":
+			cfToken := readLine(r, "新全局 Cloudflare DNS API Token (留空不变, '-' 清空): ")
+			if cfToken == "-" {
+				st.Settings.CFAPIToken = ""
+				mustPrintErr(st.Save())
+				fmt.Println("已清空全局 CF Token。")
+			} else if cfToken != "" {
+				st.Settings.CFAPIToken = cfToken
+				if st.Settings.Domain != "" {
+					st.RememberCFToken(st.Settings.Domain, cfToken)
+				}
+				mustPrintErr(st.Save())
+				fmt.Println("已更新全局 CF Token。")
+			}
+		case "d":
+			gh := readLine(r, "新 GitHub 加速前缀 (留空不变, '-' 清空): ")
+			if gh == "-" {
+				st.Settings.GHProxy = ""
+				mustPrintErr(st.Save())
+				fmt.Println("已清空 GitHub 加速前缀。")
+			} else if gh != "" {
+				st.Settings.GHProxy = gh
+				mustPrintErr(st.Save())
+				fmt.Println("已更新 GitHub 加速前缀。")
+			}
+		case "e":
+			if strings.EqualFold(readLine(r, "确认升级管理器到 latest? (y/N): "), "y") {
+				cmdStr := fmt.Sprintf("curl -fsSL \"https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh?t=%d\" -o /tmp/pmgr-up.sh && tr -d '\\r' < /tmp/pmgr-up.sh > /tmp/pmgr-up.lf.sh && mv /tmp/pmgr-up.lf.sh /tmp/pmgr-up.sh && GH_PROXY=%q bash /tmp/pmgr-up.sh", time.Now().Unix(), st.Settings.GHProxy)
+				if err := exec.Command("bash", "-c", cmdStr).Run(); err != nil {
+					fmt.Println("升级失败:", err)
+				} else {
+					fmt.Println("升级完成，建议退出后重新进入面板。")
+				}
+			}
+		case "0", "":
+			return
+		default:
+			fmt.Println("无效输入，请重新选择。")
 		}
 	}
-	gh := readLine(r, "GitHub 加速前缀(留空清空): ")
-	st.Settings.GHProxy = gh
-	if readLine(r, "升级管理器到 latest? (y/N): ") == "y" {
-		cmdStr := fmt.Sprintf("curl -fsSL \"https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh?t=%d\" -o /tmp/pmgr-up.sh && tr -d '\\r' < /tmp/pmgr-up.sh > /tmp/pmgr-up.lf.sh && mv /tmp/pmgr-up.lf.sh /tmp/pmgr-up.sh && GH_PROXY=%q bash /tmp/pmgr-up.sh", time.Now().Unix(), st.Settings.GHProxy)
-		if err := exec.Command("bash", "-c", cmdStr).Run(); err != nil {
-			fmt.Println("升级失败:", err)
-		}
-	}
-	mustPrintErr(st.Save())
 }
 
 func readLine(r *bufio.Reader, prompt string) string {
