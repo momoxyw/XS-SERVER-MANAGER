@@ -7,24 +7,51 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
 )
 
 type CertInfo struct {
-	Domain    string
-	CertPath  string
-	KeyPath   string
-	NotAfter  time.Time
-	DaysLeft  int
-	Valid     bool
+	Domain   string
+	CertPath string
+	KeyPath  string
+	NotAfter time.Time
+	DaysLeft int
+	Valid    bool
+}
+
+func sanitizeDomain(raw string) string {
+	d := strings.TrimSpace(strings.ToLower(raw))
+	d = strings.TrimPrefix(d, "*.")
+	if host, _, ok := strings.Cut(d, ":"); ok && !strings.Contains(d, "]") {
+		d = host
+	}
+	return strings.Trim(d, ".")
+}
+
+// SyncDomainToState 在系统域名为空时自动回写证书域名，避免顶部栏与 Caddy 缺域名。
+func SyncDomainToState(domain string) error {
+	clean := sanitizeDomain(domain)
+	if clean == "" {
+		return nil
+	}
+	s, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(s.Settings.Domain) != "" {
+		return nil
+	}
+	s.Settings.Domain = clean
+	return s.Save()
 }
 
 // ImportOriginCA 导入 Cloudflare Origin CA 证书与私钥
 func ImportOriginCA(domain, certPEM, keyPEM string) (CertInfo, error) {
 	dir := filepath.Join(config.CertDir, domain)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return CertInfo{}, err
 	}
 	certPath := filepath.Join(dir, "fullchain.pem")
@@ -36,6 +63,9 @@ func ImportOriginCA(domain, certPEM, keyPEM string) (CertInfo, error) {
 	if err := os.WriteFile(keyPath, []byte(keyPEM), 0o600); err != nil {
 		return CertInfo{}, err
 	}
+	if err := SyncDomainToState(domain); err != nil {
+		fmt.Printf("[警告] 回写系统域名失败: %v\n", err)
+	}
 	return Inspect(domain, certPath, keyPath)
 }
 
@@ -43,7 +73,8 @@ func ImportOriginCA(domain, certPEM, keyPEM string) (CertInfo, error) {
 func IssueACMEStandalone(domain, email string) (CertInfo, error) {
 	acmeBin := filepath.Join(os.Getenv("HOME"), ".acme.sh", "acme.sh")
 	if _, err := os.Stat(acmeBin); err != nil {
-		cmd := exec.Command("bash", "-c", fmt.Sprintf("curl -fsSL https://get.acme.sh | sh -s email=%s", email))
+		installScript := `set -e; curl -fsSL https://get.acme.sh | sh -s -- "email=$1"`
+		cmd := exec.Command("bash", "-c", installScript, "acme-install", strings.TrimSpace(email))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return CertInfo{}, fmt.Errorf("安装 acme.sh 失败: %v (%s)", err, string(out))
 		}
@@ -55,7 +86,7 @@ func IssueACMEStandalone(domain, email string) (CertInfo, error) {
 	}
 
 	dir := filepath.Join(config.CertDir, domain)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return CertInfo{}, err
 	}
 	certPath := filepath.Join(dir, "fullchain.pem")
@@ -67,6 +98,9 @@ func IssueACMEStandalone(domain, email string) (CertInfo, error) {
 	)
 	if out, err := installCmd.CombinedOutput(); err != nil {
 		return CertInfo{}, fmt.Errorf("安装证书失败: %v (%s)", err, string(out))
+	}
+	if err := SyncDomainToState(domain); err != nil {
+		fmt.Printf("[警告] 回写系统域名失败: %v\n", err)
 	}
 	return Inspect(domain, certPath, keyPath)
 }
