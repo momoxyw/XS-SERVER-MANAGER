@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/momoxyw/XS-SERVER-MANAGER/internal/config"
+	"github.com/momoxyw/XS-SERVER-MANAGER/internal/core"
 )
 
-// RenderAll 根据 state.json 重新生成 Xray 与 sing-box 运行配置
+// RenderAll 根据 state.json 重新生成 Xray 与 sing-box 运行配置，并在渲染后联动同步/重启核心
 func RenderAll(s *config.State) error {
 	if s != nil {
 		s.Normalize()
@@ -21,8 +22,12 @@ func RenderAll(s *config.State) error {
 	if err := os.MkdirAll(config.RuntimeDir, 0o755); err != nil {
 		return err
 	}
+	xrayCfgPath := filepath.Join(config.RuntimeDir, "xray.json")
 	if err := renderXray(s); err != nil {
 		return err
+	}
+	if err := core.SyncAndRestartXray(xrayCfgPath); err != nil {
+		fmt.Printf("[警告] 同步并重启 xray 失败: %v\n", err)
 	}
 	return renderSingBox(s)
 }
