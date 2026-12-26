@@ -325,11 +325,7 @@ func InstallOrUpdate(target string) error {
 		if err := runCmd("apt-get", "update"); err != nil {
 			return err
 		}
-		if err := runCmd("DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "nginx"); err != nil {
-			// runCmd 不会解析环境变量前缀，改用 env 包装
-			return fmt.Errorf("安装 nginx 失败: %w", err)
-		}
-		return nil
+		return runCmd("env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "nginx")
 	case "caddy":
 		if !hasApt() {
 			return fmt.Errorf("当前系统不支持自动安装 caddy（仅实现 apt-get）")
