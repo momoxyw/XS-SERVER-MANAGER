@@ -317,17 +317,112 @@ WantedBy=multi-user.target
 	return exec.Command("systemctl", "daemon-reload").Run()
 }
 
+func candidateUnits(spec CoreSpec) []string {
+	units := []string{spec.UnitName}
+	switch spec.Name {
+	case "xray":
+		units = append(units, "xray.service", "xray")
+	case "sing-box":
+		units = append(units, "sing-box.service", "sing-box", "singbox.service", "singbox")
+	}
+	seen := make(map[string]struct{}, len(units))
+	var out []string
+	for _, u := range units {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func isAnyUnitActive(units []string) bool {
+	for _, u := range units {
+		out, err := exec.Command("systemctl", "is-active", u).Output()
+		if err == nil && strings.TrimSpace(string(out)) == "active" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCoreProcessRunning(spec CoreSpec) bool {
+	selfPID := os.Getpid()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+
+	targets := []string{
+		filepath.Join(config.BinDir, spec.BinaryName),
+		"/usr/local/bin/" + spec.BinaryName,
+		"/usr/bin/" + spec.BinaryName,
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "" || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(name, "%d", &pid); err != nil || pid == selfPID {
+			continue
+		}
+
+		if exeLink, err := os.Readlink(filepath.Join("/proc", name, "exe")); err == nil {
+			base := filepath.Base(exeLink)
+			if base == spec.BinaryName {
+				return true
+			}
+			for _, t := range targets {
+				if exeLink == t {
+					return true
+				}
+			}
+		}
+
+		cmdBytes, err := os.ReadFile(filepath.Join("/proc", name, "cmdline"))
+		if err != nil || len(cmdBytes) == 0 {
+			continue
+		}
+		parts := strings.Split(string(cmdBytes), "\x00")
+		if len(parts) == 0 || parts[0] == "" {
+			continue
+		}
+		argv0 := parts[0]
+		if filepath.Base(argv0) == spec.BinaryName {
+			return true
+		}
+		for _, t := range targets {
+			if argv0 == t {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func Status(coreName string) string {
 	key := strings.ToLower(strings.TrimSpace(coreName))
 	spec, ok := Specs[key]
 	if !ok {
 		return "unknown"
 	}
-	out, err := exec.Command("systemctl", "is-active", spec.UnitName).Output()
-	if err != nil {
-		return "inactive"
+	if isAnyUnitActive(candidateUnits(spec)) {
+		return "active"
 	}
-	return strings.TrimSpace(string(out))
+	if isCoreProcessRunning(spec) {
+		return "active"
+	}
+	return "inactive"
 }
 
 func Uninstall(coreName string) error {
