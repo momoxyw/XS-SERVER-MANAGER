@@ -152,8 +152,13 @@ func InstallOrUpdate(coreName, ghProxy string) error {
 				fmt.Printf("[警告] 同步/重启 xray 失败: %v\n", err)
 			}
 		}
-	} else if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
-		_ = exec.Command("systemctl", "restart", spec.UnitName).Run()
+	} else if key == "sing-box" {
+		runtimeCfg := filepath.Join(config.RuntimeDir, "singbox.json")
+		if _, err := os.Stat(runtimeCfg); err == nil {
+			if err := SyncAndRestartSingBox(runtimeCfg); err != nil {
+				fmt.Printf("[警告] 同步/重启 sing-box 失败: %v\n", err)
+			}
+		}
 	}
 	return nil
 }
@@ -351,6 +356,23 @@ func resolveXrayBinary() string {
 	return "/usr/local/bin/xray"
 }
 
+func resolveSingBoxBinary() string {
+	candidates := []string{
+		filepath.Join(config.BinDir, "sing-box"),
+		"/usr/local/bin/sing-box",
+		"/usr/bin/sing-box",
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("sing-box"); err == nil {
+		return p
+	}
+	return filepath.Join(config.BinDir, "sing-box")
+}
+
 func lookupXrayGID() int {
 	if g, err := user.LookupGroup("xray"); err == nil {
 		if gid, err := strconv.Atoi(g.Gid); err == nil {
@@ -375,6 +397,20 @@ func validateXrayConfig(binPath, cfgPath string) error {
 		return fmt.Errorf("xray 配置校验失败 (%s): %w (%s)", cfgPath, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func singBoxHasInbounds(cfgPath string) bool {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false
+	}
+	var parsed struct {
+		Inbounds []any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return false
+	}
+	return len(parsed.Inbounds) > 0
 }
 
 // SyncAndRestartXray 在面板渲染完 runtime/xray.json 后调用，统一校验、同步生产路径并重启服务。
@@ -407,6 +443,43 @@ func SyncAndRestartXray(runtimeCfgPath string) error {
 		if out, err := exec.Command("systemctl", "restart", spec.UnitName).CombinedOutput(); err != nil {
 			return fmt.Errorf("重启 %s 失败: %w (%s)", spec.UnitName, err, strings.TrimSpace(string(out)))
 		}
+	}
+	return nil
+}
+
+// SyncAndRestartSingBox 在面板渲染完 runtime/singbox.json 后调用：
+// 有启用入站时校验并 enable --now / restart；无入站时若在跑则停止，避免空载常驻。
+func SyncAndRestartSingBox(runtimeCfgPath string) error {
+	if runtimeCfgPath == "" {
+		runtimeCfgPath = filepath.Join(config.RuntimeDir, "singbox.json")
+	}
+	spec := Specs["sing-box"]
+	if !singBoxHasInbounds(runtimeCfgPath) {
+		if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
+			_ = exec.Command("systemctl", "stop", spec.UnitName).Run()
+		}
+		return nil
+	}
+
+	bin := resolveSingBoxBinary()
+	if out, err := exec.Command(bin, "check", "-c", runtimeCfgPath).CombinedOutput(); err != nil {
+		return fmt.Errorf("sing-box 配置校验失败 (%s): %w (%s)", runtimeCfgPath, err, strings.TrimSpace(string(out)))
+	}
+
+	if _, err := os.Stat("/etc/systemd/system/" + spec.UnitName); err != nil {
+		if err := writeSystemdUnit(spec); err != nil {
+			return err
+		}
+	}
+
+	if exec.Command("systemctl", "is-active", "--quiet", spec.UnitName).Run() == nil {
+		if out, err := exec.Command("systemctl", "restart", spec.UnitName).CombinedOutput(); err != nil {
+			return fmt.Errorf("重启 %s 失败: %w (%s)", spec.UnitName, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if out, err := exec.Command("systemctl", "enable", "--now", spec.UnitName).CombinedOutput(); err != nil {
+		return fmt.Errorf("启用并启动 %s 失败: %w (%s)", spec.UnitName, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
