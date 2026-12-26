@@ -41,7 +41,7 @@ func main() {
 	reader := bufio.NewReader(os.Stdin)
 	for {
 		printMenu(st)
-		switch readLine(reader, "请选择 [0-9 / 99]: ") {
+		switch readLine(reader, "请选择 [0-9]: ") {
 		case "1":
 			menuCore(reader, st)
 		case "2":
@@ -59,10 +59,9 @@ func main() {
 		case "8":
 			menuDiagnostics(reader, st)
 		case "9":
-			menuSettings(reader, st)
-		case "99":
-			purgeProgramAndData(reader)
-			return
+			if menuSettings(reader, st) {
+				return
+			}
 		case "0":
 			fmt.Println("已退出。")
 			return
@@ -84,22 +83,7 @@ func printMenu(st *config.State) {
 	fmt.Println("7. 备份与恢复")
 	fmt.Println("8. 诊断与维护")
 	fmt.Println("9. 系统设置")
-	fmt.Println("99. 删除程式及清空数据 (含 Xray/sing-box/Caddy/Nginx)")
 	fmt.Println("0. 退出")
-}
-
-func purgeProgramAndData(r *bufio.Reader) {
-	fmt.Println("\n[危险] 将停止并清理 xray / sing-box / caddy / nginx 及遗留服务，并删除 /opt/proxy-mgr 全部数据与配置。")
-	confirm := readLine(r, "确认请完整输入 DELETE（其他任意键取消）: ")
-	if confirm != "DELETE" {
-		fmt.Println("已取消。")
-		return
-	}
-	if err := core.PurgeAll(); err != nil {
-		fmt.Printf("清理完成但有告警: %v\n", err)
-	} else {
-		fmt.Println("已彻底卸载核心/反代并清空全部数据。")
-	}
 }
 
 func runDaemon() {
@@ -677,83 +661,93 @@ func menuDiagnostics(r *bufio.Reader, st *config.State) {
 	fmt.Println(diag.TailUnitLogs(unit, 30))
 }
 
-func menuSettings(r *bufio.Reader, st *config.State) {
+func menuSettings(r *bufio.Reader, st *config.State) bool {
 	for {
-		tokStatus := "未设置"
-		if strings.TrimSpace(st.Settings.CFAPIToken) != "" {
-			tokStatus = "已设置"
-		}
-		fmt.Println("\n--- 系统设置 ---")
-		fmt.Printf("a) 主域名: %s\n", emptyDash(st.Settings.Domain))
-		fmt.Printf("b) 全局 ACME 邮箱: %s\n", emptyDash(st.Settings.ACMEEmail))
-		fmt.Printf("c) 全局 Cloudflare DNS API Token: %s\n", tokStatus)
-		fmt.Printf("d) GitHub 加速前缀: %s\n", emptyDash(st.Settings.GHProxy))
+		fmt.Printf("\n--- 系统设置 ---\n")
+		fmt.Printf("a) 主域名 (当前: %s)\n", emptyDash(st.Settings.Domain))
+		fmt.Printf("b) 全局 ACME 邮箱 (当前: %s)\n", emptyDash(st.Settings.ACMEEmail))
+		fmt.Printf("c) 全局 Cloudflare DNS API Token (当前: %s)\n", maskSecret(st.Settings.CFAPIToken))
+		fmt.Printf("d) GitHub 加速前缀 (当前: %s)\n", emptyDash(st.Settings.GHProxy))
 		fmt.Println("e) 升级管理器到 latest")
+		fmt.Println("f) 彻底卸载程式及清空数据 (Xray/sing-box/Caddy/Nginx/数据)")
 		fmt.Println("0) 返回主菜单")
 
-		switch readLine(r, "请选择 [a-e / 0]: ") {
+		switch readLine(r, "选择: ") {
 		case "a":
-			domain := readLine(r, "新主域名 (留空不变, '-' 清空): ")
+			domain := readLine(r, "输入主域名 ('-' 清空，回车取消): ")
 			if domain == "-" {
 				st.Settings.Domain = ""
 				mustPrintErr(st.Save())
-				fmt.Println("已清空主域名。")
 			} else if domain != "" {
 				st.Settings.Domain = domain
 				mustPrintErr(st.Save())
-				fmt.Println("已更新主域名。")
 			}
 		case "b":
-			acmeEmail := readLine(r, "新全局 ACME 邮箱 (留空不变, '-' 清空): ")
-			if acmeEmail == "-" {
+			email := readLine(r, "输入全局 ACME 邮箱 ('-' 清空，回车取消): ")
+			if email == "-" {
 				st.Settings.ACMEEmail = ""
 				mustPrintErr(st.Save())
-				fmt.Println("已清空全局 ACME 邮箱。")
-			} else if acmeEmail != "" {
-				st.Settings.ACMEEmail = acmeEmail
+			} else if email != "" {
+				st.Settings.ACMEEmail = email
 				mustPrintErr(st.Save())
-				fmt.Println("已更新全局 ACME 邮箱。")
 			}
 		case "c":
-			cfToken := readLine(r, "新全局 Cloudflare DNS API Token (留空不变, '-' 清空): ")
-			if cfToken == "-" {
+			tok := readLine(r, "输入全局 Cloudflare DNS API Token ('-' 清空，回车取消): ")
+			if tok == "-" {
 				st.Settings.CFAPIToken = ""
 				mustPrintErr(st.Save())
-				fmt.Println("已清空全局 CF Token。")
-			} else if cfToken != "" {
-				st.Settings.CFAPIToken = cfToken
+			} else if tok != "" {
+				st.Settings.CFAPIToken = tok
 				if st.Settings.Domain != "" {
-					st.RememberCFToken(st.Settings.Domain, cfToken)
+					st.RememberCFToken(st.Settings.Domain, tok)
 				}
 				mustPrintErr(st.Save())
-				fmt.Println("已更新全局 CF Token。")
 			}
 		case "d":
-			gh := readLine(r, "新 GitHub 加速前缀 (留空不变, '-' 清空): ")
+			gh := readLine(r, "输入 GitHub 加速前缀 ('-' 清空，回车取消): ")
 			if gh == "-" {
 				st.Settings.GHProxy = ""
 				mustPrintErr(st.Save())
-				fmt.Println("已清空 GitHub 加速前缀。")
 			} else if gh != "" {
 				st.Settings.GHProxy = gh
 				mustPrintErr(st.Save())
-				fmt.Println("已更新 GitHub 加速前缀。")
 			}
 		case "e":
-			if strings.EqualFold(readLine(r, "确认升级管理器到 latest? (y/N): "), "y") {
+			if strings.EqualFold(readLine(r, "升级管理器到 latest? (y/N): "), "y") {
 				cmdStr := fmt.Sprintf("curl -fsSL \"https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh?t=%d\" -o /tmp/pmgr-up.sh && tr -d '\\r' < /tmp/pmgr-up.sh > /tmp/pmgr-up.lf.sh && mv /tmp/pmgr-up.lf.sh /tmp/pmgr-up.sh && GH_PROXY=%q bash /tmp/pmgr-up.sh", time.Now().Unix(), st.Settings.GHProxy)
 				if err := exec.Command("bash", "-c", cmdStr).Run(); err != nil {
 					fmt.Println("升级失败:", err)
-				} else {
-					fmt.Println("升级完成，建议退出后重新进入面板。")
 				}
 			}
-		case "0", "":
-			return
+		case "f":
+			fmt.Println("\n[危险] 将停止并卸载 Xray/sing-box/Caddy/Nginx 及遗留服务，并彻底删除 /opt/proxy-mgr 全部数据。")
+			if readLine(r, "确认彻底删除请完整输入 DELETE: ") != "DELETE" {
+				fmt.Println("已取消。")
+				break
+			}
+			if err := core.PurgeAll(); err != nil {
+				fmt.Printf("清理完成但有告警: %v\n", err)
+			} else {
+				fmt.Println("已彻底卸载程式并清空全部数据。")
+			}
+			return true
+		case "0":
+			return false
 		default:
 			fmt.Println("无效输入，请重新选择。")
 		}
 	}
+}
+
+func maskSecret(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "-"
+	}
+	if len(s) <= 8 {
+		return "********"
+	}
+	return s[:4] + "..." + s[len(s)-4:]
 }
 
 func readLine(r *bufio.Reader, prompt string) string {
