@@ -497,4 +497,232 @@ func menuProxy(r *bufio.Reader, st *config.State) {
 	case "a":
 		mustPrintErr(proxy.Switch(st, "caddy"))
 	case "b":
-		mustPrintErr(proxy.Switch(st, "nginx
+		mustPrintErr(proxy.Switch(st, "nginx"))
+	case "c":
+		if st.Settings.ReverseProxy == "nginx" {
+			fmt.Println(proxy.RenderNginx(st))
+		} else {
+			fmt.Println(proxy.RenderCaddy(st))
+		}
+	}
+}
+
+func menuDirect(r *bufio.Reader, st *config.State) {
+	port, _ := strconv.Atoi(readLine(r, "检测端口: "))
+	fmt.Printf("内部冲突: %v\n", st.CheckPortConflict(port, ""))
+	fmt.Println(diag.ListeningSockets())
+}
+
+func menuCert(r *bufio.Reader, st *config.State) {
+	domain := readLine(r, "域名(默认全局): ")
+	if domain == "" {
+		domain = st.Settings.Domain
+	}
+	fmt.Println("a) ACME 申请  b) 触发续期  c) 查看证书有效期  d) 导入 Cloudflare Origin CA")
+	switch readLine(r, "选择: ") {
+	case "a":
+		email := readLine(r, "邮箱: ")
+		info, err := cert.IssueACMEStandalone(domain, email)
+		if err != nil {
+			fmt.Println("失败:", err)
+			return
+		}
+		fmt.Printf("有效=%v 剩余天数=%d\n", info.Valid, info.DaysLeft)
+	case "b":
+		mustPrintErr(cert.RenewAll())
+	case "c":
+		certPath := config.CertDir + "/origin.pem"
+		keyPath := config.CertDir + "/origin.key"
+		if _, err := os.Stat(certPath); err != nil {
+			certPath = config.CertDir + "/" + domain + "/fullchain.pem"
+			keyPath = config.CertDir + "/" + domain + "/privkey.pem"
+		}
+		info, err := cert.Inspect(domain, certPath, keyPath)
+		if err != nil {
+			fmt.Println("失败:", err)
+			return
+		}
+		fmt.Printf("到期=%s 剩余=%d天\n", info.NotAfter.Format(time.RFC3339), info.DaysLeft)
+	case "d":
+		if err := importOriginCert(r, st); err != nil {
+			fmt.Println("导入失败:", err)
+			return
+		}
+		fmt.Println("已导入 Origin CA 证书并尝试同步反代配置。")
+	}
+}
+
+func importOriginCert(r *bufio.Reader, st *config.State) error {
+	certPEM, err := readPEMInput(r, "证书路径 (留空则直接粘贴 PEM，以空行结束): ", "-----END CERTIFICATE-----")
+	if err != nil {
+		return err
+	}
+	keyPEM, err := readPEMInput(r, "私钥路径 (留空则直接粘贴 PEM，以空行或 END PRIVATE KEY 结束): ", "PRIVATE KEY-----")
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(config.CertDir, 0o755); err != nil {
+		return err
+	}
+	dstCert := config.CertDir + "/origin.pem"
+	dstKey := config.CertDir + "/origin.key"
+	if err := os.WriteFile(dstCert, certPEM, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dstKey, keyPEM, 0o600); err != nil {
+		return err
+	}
+
+	// 若 Caddy 目录存在，也同步一份方便 proxy.go 的候选路径命中
+	if _, err := os.Stat("/etc/caddy"); err == nil {
+		_ = os.MkdirAll("/etc/caddy/certs", 0o755)
+		_ = os.WriteFile("/etc/caddy/certs/origin.pem", certPEM, 0o644)
+		_ = os.WriteFile("/etc/caddy/certs/origin.key", keyPEM, 0o600)
+	}
+
+	if st != nil {
+		rp := strings.ToLower(strings.TrimSpace(st.Settings.ReverseProxy))
+		if rp == "caddy" || rp == "nginx" {
+			return proxy.Sync(st)
+		}
+	}
+	return nil
+}
+
+func readPEMInput(r *bufio.Reader, prompt, endMarker string) ([]byte, error) {
+	src := readLine(r, prompt)
+	if src != "" {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	var b strings.Builder
+	for {
+		line, err := r.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+		}
+		if strings.Contains(trimmed, endMarker) || err != nil {
+			break
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return nil, fmt.Errorf("未读取到有效 PEM 内容")
+	}
+	return []byte(out + "\n"), nil
+}
+
+func menuSubscription(st *config.State) {
+	fmt.Println("--- 分享链接 ---")
+	for _, l := range sub.BuildShareLinks(st) {
+		fmt.Println(l)
+	}
+	fmt.Println("--- Clash Meta ---")
+	fmt.Println(sub.BuildClashMetaYAML(st))
+	if sb, err := sub.BuildSingBoxOutboundJSON(st); err == nil {
+		fmt.Println("--- sing-box outbounds ---")
+		fmt.Println(sb)
+	}
+}
+
+func menuBackup(r *bufio.Reader, st *config.State) {
+	fmt.Println("a) 手动备份  b) 列出备份  c) 恢复指定备份")
+	switch readLine(r, "选择: ") {
+	case "a":
+		p, err := backup.CreateArchive("manual")
+		if err != nil {
+			fmt.Println("备份失败:", err)
+			return
+		}
+		fmt.Println("已生成:", p)
+	case "b":
+		files, err := backup.ListArchives()
+		mustPrintErr(err)
+		for _, f := range files {
+			fmt.Println(f)
+		}
+	case "c":
+		p := readLine(r, "备份文件路径: ")
+		if err := backup.RestoreArchive(p); err != nil {
+			fmt.Println("错误:", err)
+			return
+		}
+		reloaded, err := config.Load()
+		if err != nil {
+			fmt.Println("重新加载状态失败:", err)
+			return
+		}
+		*st = *reloaded
+		mustPrintErr(nodes.RenderAll(st))
+		restartEnabledCores(st)
+		mustPrintErr(proxy.Sync(st))
+	}
+}
+
+func menuDiagnostics(r *bufio.Reader, st *config.State) {
+	fmt.Println(diag.CheckXray())
+	fmt.Println(diag.CheckSingBox())
+	fmt.Println(diag.CheckProxy(st.Settings.ReverseProxy))
+	fmt.Println(diag.CheckOriginCert())
+	unit := readLine(r, "查看日志单元(默认 proxy-mgr-xray.service): ")
+	if unit == "" {
+		unit = "proxy-mgr-xray.service"
+	}
+	fmt.Println(diag.TailUnitLogs(unit, 30))
+}
+
+func menuSettings(r *bufio.Reader, st *config.State) {
+	domain := readLine(r, "主域名(留空不变): ")
+	if domain != "" {
+		st.Settings.Domain = domain
+	}
+	acmeEmail := readLine(r, "全局 ACME 邮箱(留空不变, '-' 清空): ")
+	if acmeEmail == "-" {
+		st.Settings.ACMEEmail = ""
+	} else if acmeEmail != "" {
+		st.Settings.ACMEEmail = acmeEmail
+	}
+	cfToken := readLine(r, "全局 Cloudflare DNS API Token(留空不变, '-' 清空): ")
+	if cfToken == "-" {
+		st.Settings.CFAPIToken = ""
+	} else if cfToken != "" {
+		st.Settings.CFAPIToken = cfToken
+		if st.Settings.Domain != "" {
+			st.RememberCFToken(st.Settings.Domain, cfToken)
+		}
+	}
+	gh := readLine(r, "GitHub 加速前缀(留空清空): ")
+	st.Settings.GHProxy = gh
+	if readLine(r, "升级管理器到 latest? (y/N): ") == "y" {
+		cmdStr := fmt.Sprintf("curl -fsSL \"https://raw.githubusercontent.com/momoxyw/XS-SERVER-MANAGER/main/scripts/install.sh?t=%d\" -o /tmp/pmgr-up.sh && tr -d '\\r' < /tmp/pmgr-up.sh > /tmp/pmgr-up.lf.sh && mv /tmp/pmgr-up.lf.sh /tmp/pmgr-up.sh && GH_PROXY=%q bash /tmp/pmgr-up.sh", time.Now().Unix(), st.Settings.GHProxy)
+		if err := exec.Command("bash", "-c", cmdStr).Run(); err != nil {
+			fmt.Println("升级失败:", err)
+		}
+	}
+	mustPrintErr(st.Save())
+}
+
+func readLine(r *bufio.Reader, prompt string) string {
+	fmt.Print(prompt)
+	s, _ := r.ReadString('\n')
+	return strings.TrimSpace(s)
+}
+
+func mustPrintErr(err error) {
+	if err != nil {
+		fmt.Println("错误:", err)
+	}
+}
+
+func emptyDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
