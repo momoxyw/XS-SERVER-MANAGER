@@ -29,7 +29,15 @@ func RenderAll(s *config.State) error {
 	if err := core.SyncAndRestartXray(xrayCfgPath); err != nil {
 		fmt.Printf("[警告] 同步并重启 xray 失败: %v\n", err)
 	}
-	return renderSingBox(s)
+
+	singboxCfgPath := filepath.Join(config.RuntimeDir, "singbox.json")
+	if err := renderSingBox(s); err != nil {
+		return err
+	}
+	if err := core.SyncAndRestartSingBox(singboxCfgPath); err != nil {
+		fmt.Printf("[警告] 同步并重启 sing-box 失败: %v\n", err)
+	}
+	return nil
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -217,6 +225,9 @@ func renderXray(s *config.State) error {
 
 func renderSingBox(s *config.State) error {
 	inbounds := []map[string]any{}
+	providers := []map[string]any{}
+	seenProviders := make(map[string]struct{})
+
 	if s == nil {
 		return writeJSON(filepath.Join(config.RuntimeDir, "singbox.json"), map[string]any{
 			"log":       map[string]any{"level": "warn"},
@@ -243,24 +254,36 @@ func renderSingBox(s *config.State) error {
 		switch proto {
 		case "hysteria2":
 			inb["users"] = []map[string]any{{"password": n.Password}}
-			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+			if tlsCfg, prov := tlsBlockWithProvider(s, n, seenProviders); tlsCfg != nil {
 				inb["tls"] = tlsCfg
+				if prov != nil {
+					providers = append(providers, prov)
+				}
 			}
 		case "tuic":
 			inb["users"] = []map[string]any{{"uuid": n.UUID, "password": n.Password}}
 			inb["congestion_control"] = "bbr"
-			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+			if tlsCfg, prov := tlsBlockWithProvider(s, n, seenProviders); tlsCfg != nil {
 				inb["tls"] = tlsCfg
+				if prov != nil {
+					providers = append(providers, prov)
+				}
 			}
 		case "anytls":
 			inb["users"] = []map[string]any{{"password": n.Password}}
-			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+			if tlsCfg, prov := tlsBlockWithProvider(s, n, seenProviders); tlsCfg != nil {
 				inb["tls"] = tlsCfg
+				if prov != nil {
+					providers = append(providers, prov)
+				}
 			}
 		case "trojan":
 			inb["users"] = []map[string]any{{"password": n.Password}}
-			if tlsCfg := tlsBlockWithState(s, n); tlsCfg != nil {
+			if tlsCfg, prov := tlsBlockWithProvider(s, n, seenProviders); tlsCfg != nil {
 				inb["tls"] = tlsCfg
+				if prov != nil {
+					providers = append(providers, prov)
+				}
 			}
 		case "shadowsocks":
 			method, pw := ensureSSMethodAndKey(n.Method, n.Password)
@@ -292,10 +315,26 @@ func renderSingBox(s *config.State) error {
 		"inbounds":  inbounds,
 		"outbounds": []map[string]any{{"type": "direct", "tag": "direct"}},
 	}
+	if len(providers) > 0 {
+		cfg["certificate_providers"] = providers
+	}
 	return writeJSON(filepath.Join(config.RuntimeDir, "singbox.json"), cfg)
 }
 
-func tlsBlockWithState(s *config.State, n config.Node) map[string]any {
+func sanitizeProviderTag(domain string) string {
+	var b strings.Builder
+	b.WriteString("acme_")
+	for _, r := range strings.ToLower(strings.TrimSpace(domain)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+func tlsBlockWithProvider(s *config.State, n config.Node, seenProviders map[string]struct{}) (map[string]any, map[string]any) {
 	var globalEmail, globalToken, globalDomain string
 	if s != nil {
 		globalEmail = s.Settings.ACMEEmail
@@ -317,7 +356,20 @@ func tlsBlockWithState(s *config.State, n config.Node) map[string]any {
 	}
 
 	if n.ACMEEnabled && domain != "" && token != "" {
-		acme := map[string]any{
+		tag := sanitizeProviderTag(domain)
+		tlsCfg := map[string]any{
+			"enabled":             true,
+			"server_name":         domain,
+			"certificate_provider": tag,
+		}
+		if _, exists := seenProviders[tag]; exists {
+			return tlsCfg, nil
+		}
+		seenProviders[tag] = struct{}{}
+
+		prov := map[string]any{
+			"type":   "acme",
+			"tag":    tag,
 			"domain": []string{domain},
 			"dns01_challenge": map[string]any{
 				"provider":  "cloudflare",
@@ -325,27 +377,23 @@ func tlsBlockWithState(s *config.State, n config.Node) map[string]any {
 			},
 		}
 		if email != "" {
-			acme["email"] = email
+			prov["email"] = email
 		}
-		return map[string]any{
-			"enabled":     true,
-			"server_name": domain,
-			"acme":        acme,
-		}
+		return tlsCfg, prov
 	}
 
 	certFile := strings.TrimSpace(n.CertFile)
 	keyFile := strings.TrimSpace(n.KeyFile)
 	if certFile == "" || keyFile == "" {
-		return nil
+		return nil, nil
 	}
 	if _, err := os.Stat(certFile); err != nil {
-		return nil
+		return nil, nil
 	}
 	if _, err := os.Stat(keyFile); err != nil {
-		return nil
+		return nil, nil
 	}
-	return tlsBlock(n)
+	return tlsBlock(n), nil
 }
 
 func tlsBlock(n config.Node) map[string]any {
