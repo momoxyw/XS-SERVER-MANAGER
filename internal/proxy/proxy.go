@@ -299,6 +299,73 @@ func reloadOrRestart(unit string) error {
 	return runCmd("systemctl", "restart", unit)
 }
 
+func UnitStatus(target string) string {
+	target = strings.ToLower(strings.TrimSpace(target))
+	if _, err := exec.LookPath(target); err != nil {
+		return "未安装"
+	}
+	if exec.Command("systemctl", "is-active", "--quiet", target).Run() == nil {
+		return "运行中"
+	}
+	return "已安装(未运行)"
+}
+
+func hasApt() bool {
+	_, err := exec.LookPath("apt-get")
+	return err == nil
+}
+
+func InstallOrUpdate(target string) error {
+	target = strings.ToLower(strings.TrimSpace(target))
+	switch target {
+	case "nginx":
+		if !hasApt() {
+			return fmt.Errorf("当前系统不支持自动安装 nginx（仅实现 apt-get）")
+		}
+		if err := runCmd("apt-get", "update"); err != nil {
+			return err
+		}
+		if err := runCmd("DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "nginx"); err != nil {
+			// runCmd 不会解析环境变量前缀，改用 env 包装
+			return fmt.Errorf("安装 nginx 失败: %w", err)
+		}
+		return nil
+	case "caddy":
+		if !hasApt() {
+			return fmt.Errorf("当前系统不支持自动安装 caddy（仅实现 apt-get）")
+		}
+		script := `set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+apt-get update
+apt-get install -y caddy`
+		return runCmd("bash", "-c", script)
+	default:
+		return fmt.Errorf("不支持的反代类型: %s", target)
+	}
+}
+
+func Uninstall(target string, s *config.State) error {
+	target = strings.ToLower(strings.TrimSpace(target))
+	switch target {
+	case "caddy", "nginx":
+		_ = exec.Command("systemctl", "disable", "--now", target).Run()
+		if hasApt() {
+			_ = runCmd("bash", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get remove -y %s", target))
+		}
+		if s != nil && strings.EqualFold(strings.TrimSpace(s.Settings.ReverseProxy), target) {
+			s.Settings.ReverseProxy = "none"
+			return s.Save()
+		}
+		return nil
+	default:
+		return fmt.Errorf("不支持的反代类型: %s", target)
+	}
+}
+
 func applyTarget(s *config.State, target string, switchUnits bool) error {
 	if s == nil {
 		return fmt.Errorf("状态为空")
