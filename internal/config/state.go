@@ -226,7 +226,7 @@ func (s *State) normalizeLocked() {
 		}
 		if strings.TrimSpace(n.CFAPIToken) != "" {
 			s.rememberCFTokenLocked(targetDomain, n.CFAPIToken)
-		} else if n.ACMEEnabled || proto == "hysteria2" {
+		} else if n.ACMEEnabled || proto == "hysteria2" || proto == "anytls" {
 			if tok := s.lookupCFTokenLocked(targetDomain); tok != "" {
 				n.CFAPIToken = tok
 			} else if fallback := strings.TrimSpace(s.Settings.CFAPIToken); fallback != "" {
