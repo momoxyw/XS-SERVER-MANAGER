@@ -142,28 +142,28 @@ func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port in
 	sec := nodeSecurity(n)
 
 	if mode == "direct" {
-    acmeDomain := strings.TrimSpace(n.ACMEDomain)
-    nodeSNI := strings.TrimSpace(n.SNI)
-    nodeDomain := strings.TrimSpace(n.Domain)
+		acmeDomain := strings.TrimSpace(n.ACMEDomain)
+		nodeSNI := strings.TrimSpace(n.SNI)
+		nodeDomain := strings.TrimSpace(n.Domain)
 
-    if n.ACMEEnabled && acmeDomain != "" {
-        host = acmeDomain
-    } else {
-        host = firstNonEmpty(nodeDomain, nodeSNI, detectPublicIP(), "127.0.0.1")
-    }
-    if sec == "reality" {
-        sni = firstNonEmpty(n.RealityServerName, nodeSNI, "www.microsoft.com")
-    } else {
-        sni = firstNonEmpty(acmeDomain, nodeSNI, nodeDomain)
-        if sni == "" && !n.ACMEEnabled {
-            sni = globalDomain
-        }
-    }
-    port = 443
-    if n.Port > 0 {
-        port = n.Port
-    }
-    return host, sni, port
+		if n.ACMEEnabled && acmeDomain != "" {
+			host = acmeDomain
+		} else {
+			host = firstNonEmpty(nodeDomain, nodeSNI, detectPublicIP(), "127.0.0.1")
+		}
+		if sec == "reality" {
+			sni = firstNonEmpty(n.RealityServerName, nodeSNI, "www.microsoft.com")
+		} else {
+			sni = firstNonEmpty(acmeDomain, nodeSNI, nodeDomain)
+			if sni == "" && !n.ACMEEnabled {
+				sni = globalDomain
+			}
+		}
+		port = 443
+		if n.Port > 0 {
+			port = n.Port
+		}
+		return host, sni, port
 	}
 
 	host = firstNonEmpty(n.Domain, globalDomain, "127.0.0.1")
