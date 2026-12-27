@@ -142,20 +142,20 @@ func renderXray(s *config.State) error {
 
 		switch proto {
 		case "vless":
-			flow := ""
-			if sec == "reality" && transport != "xhttp" {
-				flow = firstNonEmpty(n.Flow, "xtls-rprx-vision")
-			} else if sec == "reality" {
-				flow = strings.TrimSpace(n.Flow)
-			}
-			client := map[string]any{"id": n.UUID}
-			if flow != "" {
-				client["flow"] = flow
-			}
-			inb["settings"] = map[string]any{
-				"clients":    []map[string]any{client},
-				"decryption": "none",
-			}
+    flow := strings.TrimSpace(n.Flow)
+    if sec == "reality" && transport == "xhttp" {
+        flow = ""
+    } else if sec == "reality" && flow == "" {
+        flow = "xtls-rprx-vision"
+    }
+    client := map[string]any{"id": n.UUID}
+    if flow != "" {
+        client["flow"] = flow
+    }
+    inb["settings"] = map[string]any{
+        "clients":    []map[string]any{client},
+        "decryption": "none",
+    }
 		case "vmess":
 			inb["settings"] = map[string]any{
 				"clients": []map[string]any{{"id": n.UUID}},
