@@ -220,6 +220,18 @@ func (s *State) normalizeLocked() {
 		}
 		n.Path = path
 
+		acmeDomain := strings.TrimSpace(n.ACMEDomain)
+		if acmeDomain != "" {
+			n.ACMEDomain = acmeDomain
+			if strings.TrimSpace(n.SNI) == "" && (n.ACMEEnabled || proto == "hysteria2" || proto == "anytls") {
+				n.SNI = acmeDomain
+			}
+		}
+
+		if n.ACMEEnabled && strings.TrimSpace(n.ACMEEmail) == "" && strings.TrimSpace(s.Settings.ACMEEmail) != "" {
+			n.ACMEEmail = strings.TrimSpace(s.Settings.ACMEEmail)
+		}
+
 		targetDomain := normalizeDomainKey(n.ACMEDomain)
 		if targetDomain == "" {
 			targetDomain = normalizeDomainKey(n.Domain)
