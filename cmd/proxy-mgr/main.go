@@ -691,16 +691,69 @@ func menuBackup(r *bufio.Reader, st *config.State) {
 }
 
 func menuDiagnostics(r *bufio.Reader, st *config.State) {
-	fmt.Println(diag.CheckXray())
-	fmt.Println(diag.CheckSingBox())
-	fmt.Println(diag.CheckProxy(st.Settings.ReverseProxy))
-	fmt.Println(diag.CheckOriginCert())
-	unit := readLine(r, "查看日志单元(默认 proxy-mgr-xray.service): ")
-	if unit == "" {
-		unit = "proxy-mgr-xray.service"
+	for {
+		fmt.Println("\n--- 诊断与维护 ---")
+		fmt.Println("1. 核心/反代/证书总览")
+		fmt.Println("2. 网络检查与 DNS 修复 (含 DNS64 切换)")
+		fmt.Println("3. 端口监听与 ACME 巡检")
+		fmt.Println("4. 查看服务日志")
+		fmt.Println("0. 返回主菜单")
+
+		switch readLine(r, "选择: ") {
+		case "1":
+			fmt.Println(diag.CheckXray())
+			fmt.Println(diag.CheckSingBox())
+			fmt.Println(diag.CheckProxy(st.Settings.ReverseProxy))
+			fmt.Println(diag.CheckOriginCert())
+		case "2":
+			menuNetworkRepair(r)
+		case "3":
+			fmt.Println(diag.ListeningSockets())
+			fmt.Println(diag.CheckACMEHealth())
+		case "4":
+			unit := readLine(r, "查看日志单元(默认 proxy-mgr-singbox.service): ")
+			if unit == "" {
+				unit = "proxy-mgr-singbox.service"
+			}
+			fmt.Println(diag.TailUnitLogs(unit, 40))
+		case "0":
+			return
+		default:
+			fmt.Println("无效输入，请重新选择。")
+		}
 	}
-	fmt.Println(diag.TailUnitLogs(unit, 30))
 }
+
+func menuNetworkRepair(r *bufio.Reader) {
+	fmt.Println("\n--- 网络检查与 DNS 修复 ---")
+	fmt.Println(diag.InspectResolvConf())
+	fmt.Println(diag.ProbeEgress())
+	fmt.Println("a) 自动补齐 Cloudflare + Google 公共 DNS (IPv4 & IPv6)")
+	fmt.Println("b) 启用 DNS64 (清空冲突 DNS，适合 IPv6-only VPS)")
+	fmt.Println("c) 仅重新探测出口与 MTU")
+	fmt.Println("0) 返回")
+
+	switch strings.ToLower(readLine(r, "选择: ")) {
+	case "a":
+		mustPrintErr(diag.RepairDNS(false))
+		fmt.Println(diag.InspectResolvConf())
+	case "b":
+		if strings.EqualFold(readLine(r, "确认清空冲突 DNS 并切换为 DNS64? (y/N): "), "y") {
+			mustPrintErr(diag.RepairDNS(true))
+			fmt.Println(diag.InspectResolvConf())
+			restartEnabledCoresByUnit("proxy-mgr-singbox.service")
+		}
+	case "c":
+		fmt.Println(diag.ProbeEgress())
+	}
+}
+
+func restartEnabledCoresByUnit(unit string) {
+	if strings.EqualFold(readLine(bufio.NewReader(os.Stdin), "是否顺便重启 "+unit+"? (y/N): "), "y") {
+		restartUnitIfActive(unit)
+	}
+}
+
 
 func menuSettings(r *bufio.Reader, st *config.State) bool {
 	for {
