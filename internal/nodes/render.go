@@ -351,7 +351,17 @@ func tlsBlockWithProvider(s *config.State, n config.Node, seenProviders map[stri
 		globalToken = s.Settings.CFAPIToken
 		globalDomain = s.Settings.Domain
 	}
-	domain := firstNonEmpty(n.ACMEDomain, n.SNI, n.Domain, globalDomain)
+
+	isDirect := strings.EqualFold(strings.TrimSpace(n.Mode), "direct")
+	acmeDomain := strings.TrimSpace(n.ACMEDomain)
+	domain := acmeDomain
+	if domain == "" {
+		if isDirect && n.ACMEEnabled {
+			domain = firstNonEmpty(n.SNI, n.Domain)
+		} else {
+			domain = firstNonEmpty(n.SNI, n.Domain, globalDomain)
+		}
+	}
 	email := firstNonEmpty(n.ACMEEmail, globalEmail)
 
 	token := strings.TrimSpace(n.CFAPIToken)
@@ -361,8 +371,8 @@ func tlsBlockWithProvider(s *config.State, n config.Node, seenProviders map[stri
 	if token == "" {
 		token = strings.TrimSpace(globalToken)
 	}
-	if token != "" && s != nil && domain != "" {
-		s.RememberCFToken(domain, token)
+	if token != "" && s != nil && acmeDomain != "" {
+		s.RememberCFToken(acmeDomain, token)
 	}
 
 	if n.ACMEEnabled && domain != "" && token != "" {
