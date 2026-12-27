@@ -122,6 +122,17 @@ func nodeSecurity(n config.Node) string {
 	return sec
 }
 
+func effectiveRealityFlow(n config.Node, transport string) string {
+	if strings.EqualFold(strings.TrimSpace(transport), "xhttp") {
+		flow := strings.TrimSpace(n.Flow)
+		if strings.EqualFold(flow, "xtls-rprx-vision") {
+			return ""
+		}
+		return flow
+	}
+	return firstNonEmpty(n.Flow, "xtls-rprx-vision")
+}
+
 func nodeHostSNIPort(st *config.State, n config.Node) (host, sni string, port int) {
 	globalDomain := ""
 	if st != nil {
@@ -201,7 +212,9 @@ func BuildShareLinks(st *config.State) []string {
 
 			if sec == "reality" {
 				q.Set("security", "reality")
-				q.Set("flow", firstNonEmpty(n.Flow, "xtls-rprx-vision"))
+				if flow := effectiveRealityFlow(n, transport); flow != "" {
+					q.Set("flow", flow)
+				}
 				q.Set("fp", firstNonEmpty(n.Fingerprint, "chrome"))
 				if sni != "" {
 					q.Set("sni", sni)
@@ -360,12 +373,19 @@ func BuildClashMetaYAML(st *config.State) string {
 				continue
 			}
 			if sec == "reality" {
-				flow := firstNonEmpty(n.Flow, "xtls-rprx-vision")
+				flow := effectiveRealityFlow(n, transport)
 				fp := firstNonEmpty(n.Fingerprint, "chrome")
-				proxies = append(proxies, fmt.Sprintf(
-					`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, udp: true, flow: %q, tls: true, client-fingerprint: %q, reality-opts: {public-key: %q, short-id: %q}, servername: %q, network: %q}`,
-					name, host, port, n.UUID, flow, fp, n.RealityPublicKey, n.RealityShortID, sni, firstNonEmpty(transport, "tcp"),
-				))
+				if flow != "" {
+					proxies = append(proxies, fmt.Sprintf(
+						`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, udp: true, flow: %q, tls: true, client-fingerprint: %q, reality-opts: {public-key: %q, short-id: %q}, servername: %q, network: %q}`,
+						name, host, port, n.UUID, flow, fp, n.RealityPublicKey, n.RealityShortID, sni, firstNonEmpty(transport, "tcp"),
+					))
+				} else {
+					proxies = append(proxies, fmt.Sprintf(
+						`- {name: %q, type: vless, server: %q, port: %d, uuid: %q, udp: true, tls: true, client-fingerprint: %q, reality-opts: {public-key: %q, short-id: %q}, servername: %q, network: %q}`,
+						name, host, port, n.UUID, fp, n.RealityPublicKey, n.RealityShortID, sni, firstNonEmpty(transport, "tcp"),
+					))
+				}
 			} else if transport == "xhttp" {
 				xhttpHost := firstNonEmpty(n.Domain, globalDomain, host)
 				xhttpMode := firstNonEmpty(n.XHTTPMode, "auto")
@@ -505,7 +525,7 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 			}
 			flow := ""
 			if sec == "reality" {
-				flow = firstNonEmpty(n.Flow, "xtls-rprx-vision")
+				flow = effectiveRealityFlow(n, transport)
 				tlsCfg["utls"] = map[string]interface{}{
 					"enabled":     true,
 					"fingerprint": firstNonEmpty(n.Fingerprint, "chrome"),
