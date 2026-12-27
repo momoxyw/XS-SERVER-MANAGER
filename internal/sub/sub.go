@@ -179,7 +179,7 @@ func uniqueTag(base string, used map[string]int) string {
 	return fmt.Sprintf("%s-%d", base, count+1)
 }
 
-// BuildShareLinks builds VLESS / VMess / Trojan / Hysteria2 / Shadowsocks share URIs.
+// BuildShareLinks builds VLESS / VMess / Trojan / Hysteria2 / AnyTLS / Shadowsocks share URIs.
 func BuildShareLinks(st *config.State) []string {
 	if st == nil {
 		return nil
@@ -318,6 +318,22 @@ func BuildShareLinks(st *config.State) []string {
 			links = append(links, fmt.Sprintf("hysteria2://%s@%s:%d?insecure=%s&sni=%s#%s",
 				n.Password, host, port, insecureVal, url.QueryEscape(sni), url.PathEscape(name)))
 
+		case "anytls":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			insecureVal := "0"
+			if skipVerify {
+				insecureVal = "1"
+			}
+			q := url.Values{}
+			q.Set("insecure", insecureVal)
+			if sni != "" {
+				q.Set("sni", sni)
+			}
+			links = append(links, fmt.Sprintf("anytls://%s@%s:%d?%s#%s",
+				n.Password, host, port, q.Encode(), url.PathEscape(name)))
+
 		case "shadowsocks":
 			if strings.TrimSpace(n.Password) == "" {
 				continue
@@ -449,6 +465,16 @@ func BuildClashMetaYAML(st *config.State) string {
 			}
 			proxies = append(proxies, fmt.Sprintf(
 				`- {name: %q, type: hysteria2, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
+				name, host, port, n.Password, skipVerify, sni,
+			))
+			names = append(names, fmt.Sprintf("%q", name))
+
+		case "anytls":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			proxies = append(proxies, fmt.Sprintf(
+				`- {name: %q, type: anytls, server: %q, port: %d, password: %q, skip-cert-verify: %t, sni: %q}`,
 				name, host, port, n.Password, skipVerify, sni,
 			))
 			names = append(names, fmt.Sprintf("%q", name))
@@ -639,6 +665,24 @@ func BuildSingBoxOutboundJSON(st *config.State) (string, error) {
 			}
 			outbounds = append(outbounds, singBoxOutbound{
 				Type:       "hysteria2",
+				Tag:        name,
+				Server:     host,
+				ServerPort: port,
+				Password:   n.Password,
+				TLS: map[string]interface{}{
+					"enabled":     true,
+					"insecure":    skipVerify,
+					"server_name": sni,
+				},
+			})
+			tags = append(tags, name)
+
+		case "anytls":
+			if strings.TrimSpace(n.Password) == "" {
+				continue
+			}
+			outbounds = append(outbounds, singBoxOutbound{
+				Type:       "anytls",
 				Tag:        name,
 				Server:     host,
 				ServerPort: port,
