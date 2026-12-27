@@ -223,7 +223,7 @@ func (s *State) normalizeLocked() {
 		acmeDomain := strings.TrimSpace(n.ACMEDomain)
 		if acmeDomain != "" {
 			n.ACMEDomain = acmeDomain
-			if strings.TrimSpace(n.SNI) == "" && (n.ACMEEnabled || proto == "hysteria2" || proto == "anytls") {
+			if n.ACMEEnabled && strings.TrimSpace(n.SNI) == "" {
 				n.SNI = acmeDomain
 			}
 		}
