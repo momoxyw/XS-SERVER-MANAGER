@@ -279,7 +279,7 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 				coreName = st.Settings.DefaultCore
 			}
 		}
-		if proto == "hysteria2" && coreName != "sing-box" {
+		if (proto == "hysteria2" || proto == "anytls") && coreName != "sing-box" {
 			fmt.Println("提示: hysteria2 仅支持 sing-box 内核，已自动切换为 sing-box。")
 			coreName = "sing-box"
 		}
