@@ -539,7 +539,7 @@ func menuCert(r *bufio.Reader, st *config.State) {
 		}
 		fmt.Printf("到期=%s 剩余=%d天\n", info.NotAfter.Format(time.RFC3339), info.DaysLeft)
 	case "d":
-		if err := importOriginCert(r, st); err != nil {
+		if err := importOriginCert(r, st, domain); err != nil {
 			fmt.Println("导入失败:", err)
 			return
 		}
@@ -547,7 +547,7 @@ func menuCert(r *bufio.Reader, st *config.State) {
 	}
 }
 
-func importOriginCert(r *bufio.Reader, st *config.State) error {
+func importOriginCert(r *bufio.Reader, st *config.State, domain string) error {
 	certPEM, err := readPEMInput(r, "证书路径 (留空则直接粘贴 PEM，以空行结束): ", "-----END CERTIFICATE-----")
 	if err != nil {
 		return err
@@ -577,6 +577,36 @@ func importOriginCert(r *bufio.Reader, st *config.State) error {
 	}
 
 	if st != nil {
+		domain = strings.TrimSpace(domain)
+		stateChanged := false
+		if domain != "" && strings.TrimSpace(st.Settings.Domain) != domain {
+			st.Settings.Domain = domain
+			stateChanged = true
+		}
+		effectiveDomain := strings.TrimSpace(st.Settings.Domain)
+		if effectiveDomain != "" {
+			for i := range st.Nodes {
+				n := &st.Nodes[i]
+				if strings.EqualFold(strings.TrimSpace(n.Mode), "cdn") {
+					if strings.TrimSpace(n.Domain) == "" {
+						n.Domain = effectiveDomain
+						stateChanged = true
+					}
+					if strings.TrimSpace(n.SNI) == "" && !strings.EqualFold(strings.TrimSpace(n.Security), "reality") {
+						n.SNI = effectiveDomain
+						stateChanged = true
+					}
+				}
+			}
+		}
+		if stateChanged {
+			if err := st.Save(); err != nil {
+				return err
+			}
+			_ = nodes.RenderAll(st)
+			restartEnabledCores(st)
+		}
+
 		rp := strings.ToLower(strings.TrimSpace(st.Settings.ReverseProxy))
 		if rp == "caddy" || rp == "nginx" {
 			return proxy.Sync(st)
