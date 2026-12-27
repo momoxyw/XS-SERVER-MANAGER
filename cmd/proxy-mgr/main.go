@@ -315,9 +315,17 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 
 		var flow, realityDest, realitySNI, realityPubKey, realityPrivKey, realityShortID, fingerprint string
 		if security == "reality" {
-			flow = readLine(r, "Flow (默认 xtls-rprx-vision): ")
-			if flow == "" {
-				flow = "xtls-rprx-vision"
+			promptFlow := "Flow (TCP 默认 xtls-rprx-vision，XHTTP 默认留空，'-' 清空): "
+			rawFlow := readLine(r, promptFlow)
+			switch strings.ToLower(strings.TrimSpace(rawFlow)) {
+			case "-", "none", "clear", "empty":
+				flow = ""
+			case "":
+				if transport != "xhttp" {
+					flow = "xtls-rprx-vision"
+				}
+			default:
+				flow = rawFlow
 			}
 			realityDest = readLine(r, "Reality Dest (默认 www.microsoft.com:443): ")
 			if realityDest == "" {
