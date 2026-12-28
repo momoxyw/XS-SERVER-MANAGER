@@ -256,7 +256,7 @@ func renderCaddyWithTLS(s *config.State, existingTLSDirective string) string {
 			}
 		}
 	}
-	fmt.Fprintf(&b, "\thandle {\n\t\trespond \"Not Found\" 404\n\t}\n}\n")
+	fmt.Fprintf(&b, "\thandle {\n\t\troot * /opt/proxy-mgr/www/decoy\n\t\tfile_server\n\t}\n}\n")
 	return b.String()
 }
 
