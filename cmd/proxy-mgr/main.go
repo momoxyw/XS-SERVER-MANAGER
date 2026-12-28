@@ -488,8 +488,163 @@ func menuNodes(r *bufio.Reader, st *config.State) {
 	}
 }
 
+const (
+	decoySiteDir      = "/opt/proxy-mgr/www/decoy"
+	repoDecoySiteHTML = "web/decoy-site/index.html"
+)
+
+const defaultDecoyHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Notes &amp; Archive</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 4rem auto; padding: 0 1.25rem; line-height: 1.6; color: #222; }
+    h1 { font-size: 1.6rem; margin-bottom: 0.5rem; }
+    .meta { color: #666; font-size: 0.9rem; margin-bottom: 2rem; }
+  </style>
+</head>
+<body>
+  <h1>Notes &amp; Archive</h1>
+  <p class="meta">Updated recently</p>
+  <p>Static placeholder page managed by proxy-mgr.</p>
+</body>
+</html>
+`
+
+func ensureDecoySite() (string, error) {
+	indexPath := filepath.Join(decoySiteDir, "index.html")
+	if _, err := os.Stat(indexPath); err == nil {
+		return indexPath, nil
+	}
+	if err := os.MkdirAll(decoySiteDir, 0o755); err != nil {
+		return "", err
+	}
+	content := []byte(defaultDecoyHTML)
+	if data, err := os.ReadFile(repoDecoySiteHTML); err == nil && len(data) > 0 {
+		content = data
+	}
+	if err := os.WriteFile(indexPath, content, 0o644); err != nil {
+		return "", err
+	}
+	return indexPath, nil
+}
+
+func renderDecoyHTML(title, subtitle, body string) string {
+	return fmt.Sprintf(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>%s</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 4rem auto; padding: 0 1.25rem; line-height: 1.6; color: #222; }
+    h1 { font-size: 1.6rem; margin-bottom: 0.5rem; }
+    .meta { color: #666; font-size: 0.9rem; margin-bottom: 2rem; }
+  </style>
+</head>
+<body>
+  <h1>%s</h1>
+  <p class="meta">%s</p>
+  <p>%s</p>
+</body>
+</html>
+`, html.EscapeString(title), html.EscapeString(title), html.EscapeString(subtitle), html.EscapeString(body))
+}
+
+func openInEditor(path string) error {
+	editor := strings.TrimSpace(os.Getenv("EDITOR"))
+	if editor == "" {
+		if _, err := exec.LookPath("nano"); err == nil {
+			editor = "nano"
+		} else {
+			editor = "vi"
+		}
+	}
+	cmd := exec.Command(editor, path)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func menuDecoySite(r *bufio.Reader, st *config.State) {
+	indexPath, err := ensureDecoySite()
+	if err != nil {
+		fmt.Println("初始化静态伪装站失败:", err)
+		return
+	}
+	for {
+		info, _ := os.Stat(indexPath)
+		modStr := "-"
+		sizeStr := "-"
+		if info != nil {
+			modStr = info.ModTime().Format("2006-01-02 15:04:05")
+			sizeStr = fmt.Sprintf("%d B", info.Size())
+		}
+		fmt.Printf("\n--- 静态伪装站 (%s) ---\n", decoySiteDir)
+		fmt.Printf("index.html 大小: %s | 修改时间: %s\n", sizeStr, modStr)
+		fmt.Println("a) 快速编辑标题 / 副标题 / 正文")
+		fmt.Println("b) 使用编辑器直接编辑 index.html")
+		fmt.Println("c) 预览 index.html 内容")
+		fmt.Println("d) 恢复默认空壳")
+		fmt.Println("0) 返回")
+
+		switch strings.ToLower(readLine(r, "选择: ")) {
+		case "a":
+			title := readLine(r, "页面标题 (默认 Notes & Archive): ")
+			if title == "" {
+				title = "Notes & Archive"
+			}
+			subtitle := readLine(r, "副标题/时间 (默认 Updated recently): ")
+			if subtitle == "" {
+				subtitle = "Updated recently"
+			}
+			body := readLine(r, "正文内容 (默认 Static placeholder page managed by proxy-mgr.): ")
+			if body == "" {
+				body = "Static placeholder page managed by proxy-mgr."
+			}
+			content := renderDecoyHTML(title, subtitle, body)
+			if err := os.WriteFile(indexPath, []byte(content), 0o644); err != nil {
+				fmt.Println("写入失败:", err)
+			} else {
+				fmt.Println("已更新:", indexPath)
+			}
+		case "b":
+			if err := openInEditor(indexPath); err != nil {
+				fmt.Println("打开编辑器失败:", err)
+			}
+		case "c":
+			data, err := os.ReadFile(indexPath)
+			if err != nil {
+				fmt.Println("读取失败:", err)
+			} else {
+				fmt.Println(string(data))
+			}
+		case "d":
+			if !strings.EqualFold(readLine(r, "确认覆盖为默认空壳? (y/N): "), "y") {
+				break
+			}
+			content := []byte(defaultDecoyHTML)
+			if data, err := os.ReadFile(repoDecoySiteHTML); err == nil && len(data) > 0 {
+				content = data
+			}
+			if err := os.WriteFile(indexPath, content, 0o644); err != nil {
+				fmt.Println("恢复失败:", err)
+			} else {
+				fmt.Println("已恢复默认空壳:", indexPath)
+			}
+		case "0":
+			return
+		default:
+			fmt.Println("无效输入，请重新选择。")
+		}
+	}
+}
+
 func menuProxy(r *bufio.Reader, st *config.State) {
-	fmt.Println("a) 切换为 Caddy  b) 切换为 Nginx  c) 预览当前反代配置")
+	fmt.Println("a) 切换为 Caddy  b) 切换为 Nginx  c) 预览当前反代配置  d) 编辑静态伪装站")
 	switch readLine(r, "选择: ") {
 	case "a":
 		mustPrintErr(proxy.Switch(st, "caddy"))
@@ -501,6 +656,8 @@ func menuProxy(r *bufio.Reader, st *config.State) {
 		} else {
 			fmt.Println(proxy.RenderCaddy(st))
 		}
+	case "d":
+		menuDecoySite(r, st)
 	}
 }
 
