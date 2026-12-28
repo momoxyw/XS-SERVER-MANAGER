@@ -6,8 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +31,123 @@ import (
 
 var Version = "dev"
 
+const (
+	updateCacheFile  = "/opt/proxy-mgr/data/update-check.json"
+	updateCheckTTL   = 6 * time.Hour
+	latestReleaseURL = "https://api.github.com/repos/momoxyw/XS-SERVER-MANAGER/releases/latest"
+)
+
+type updateCheckCache struct {
+	CheckedAt     time.Time `json:"checked_at"`
+	LatestVersion string    `json:"latest_version"`
+}
+
+func normalizeVer(v string) string {
+	v = strings.TrimSpace(strings.TrimPrefix(strings.ToLower(v), "v"))
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		v = v[:i]
+	}
+	return v
+}
+
+func parseSemverParts(v string) ([3]int, bool) {
+	var out [3]int
+	v = normalizeVer(v)
+	if v == "" || v == "dev" {
+		return out, false
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return out, false
+	}
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func isNewerVersion(current, latest string) bool {
+	cur, ok1 := parseSemverParts(current)
+	lat, ok2 := parseSemverParts(latest)
+	if !ok1 || !ok2 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if lat[i] != cur[i] {
+			return lat[i] > cur[i]
+		}
+	}
+	return false
+}
+
+func fetchLatestReleaseVersion(ghProxy string) string {
+	url := latestReleaseURL
+	if p := strings.TrimRight(strings.TrimSpace(ghProxy), "/"); p != "" {
+		url = p + "/" + url
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "proxy-mgr/"+Version)
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.TagName)
+}
+
+func checkUpdateAsync(ghProxy string, noticeCh chan<- string) {
+	defer close(noticeCh)
+	if os.Getenv("PROXY_MGR_NO_UPDATE_CHECK") == "1" {
+		return
+	}
+
+	var cache updateCheckCache
+	if raw, err := os.ReadFile(updateCacheFile); err == nil {
+		_ = json.Unmarshal(raw, &cache)
+	}
+
+	latest := cache.LatestVersion
+	if latest == "" || time.Since(cache.CheckedAt) >= updateCheckTTL {
+		if fetched := fetchLatestReleaseVersion(ghProxy); fetched != "" {
+			latest = fetched
+			_ = os.MkdirAll(filepath.Dir(updateCacheFile), 0o755)
+			if data, err := json.Marshal(updateCheckCache{
+				CheckedAt:     time.Now(),
+				LatestVersion: latest,
+			}); err == nil {
+				_ = os.WriteFile(updateCacheFile, data, 0o600)
+			}
+		}
+	}
+
+	if latest != "" && isNewerVersion(Version, latest) {
+		noticeCh <- fmt.Sprintf("发现新版本: %s (当前: %s)，可在 9 -> e 升级。", latest, Version)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "daemon" {
 		runDaemon()
@@ -40,8 +160,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	noticeCh := make(chan string, 1)
+	go checkUpdateAsync(st.Settings.GHProxy, noticeCh)
+
+	printedNotice := false
 	reader := bufio.NewReader(os.Stdin)
 	for {
+		if !printedNotice {
+			select {
+			case msg := <-noticeCh:
+				if msg != "" {
+					fmt.Printf("\n[提示] %s\n", msg)
+				}
+				printedNotice = true
+			default:
+			}
+		}
 		printMenu(st)
 		switch readLine(reader, "请选择 [0-9]: ") {
 		case "1":
@@ -912,7 +1046,6 @@ func restartEnabledCoresByUnit(unit string) {
 		restartUnitIfActive(unit)
 	}
 }
-
 
 func menuSettings(r *bufio.Reader, st *config.State) bool {
 	for {
